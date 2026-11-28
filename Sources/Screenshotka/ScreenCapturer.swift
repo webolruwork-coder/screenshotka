@@ -77,19 +77,31 @@ enum ScreenCapturer {
     /// прижав к верхнему-левому углу. Поэтому снимаем с запасом и обрезаем по отступам,
     /// замеренным на самом кадре — самокалибровка, без захардкоженных размеров тени
     /// (переживёт смену теней в будущих macOS). Итог совпадает с ⌘⇧4 → Пробел.
-    static func capture(windowID: CGWindowID) async throws -> CGImage {
+    static func capture(windowID: CGWindowID, scale: CGFloat? = nil) async throws -> CGImage {
         let content = try await shareableContent()
         guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
             throw CaptureError.noWindow
         }
-        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        let resolvedScale: CGFloat
+        if let scale {
+            resolvedScale = scale
+        } else {
+            let winFrame = window.frame
+            resolvedScale = await MainActor.run {
+                let cocoa = Self.cocoaFrame(forCGWindowBounds: winFrame)
+                let screen = cocoa.flatMap { f in
+                    NSScreen.screens.max { $0.frame.intersection(f).area < $1.frame.intersection(f).area }
+                }
+                return screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+            }
+        }
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let config = SCStreamConfiguration()
-        let wPx = Int((window.frame.width * scale).rounded())
-        let hPx = Int((window.frame.height * scale).rounded())
+        let wPx = Int((window.frame.width * resolvedScale).rounded())
+        let hPx = Int((window.frame.height * resolvedScale).rounded())
         let includeShadow = Settings.shared.screenshotWindowShadow
         // Запас под тень: сегодняшняя системная ~112px @2x, берём с многократным запасом.
-        let pad = includeShadow ? Int(300 * scale) : 0
+        let pad = includeShadow ? Int(300 * resolvedScale) : 0
         config.width = wPx + pad
         config.height = hPx + pad
         config.showsCursor = false   // курсор в снимок не включаем (как в стандартной скриншотилке)

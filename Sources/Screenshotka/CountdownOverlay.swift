@@ -1,23 +1,30 @@
 import AppKit
 
-/// Обратный отсчёт перед началом записи (3 · 2 · 1).
+/// Обратный отсчёт перед началом записи (3 · 2 · 1). Esc — отмена.
 final class CountdownOverlay {
     private var panel: NSPanel?
     private let label = NSTextField(labelWithString: "")
     private var value: Int
     private let completion: () -> Void
+    private let onCancel: (() -> Void)?
     private var timer: Timer?
+    private var keyMonitor: Any?
+    private var finished = false
 
-    /// Показывает отсчёт на экране и вызывает completion по завершении.
-    static func run(on screen: NSScreen, from: Int, completion: @escaping () -> Void) {
-        let o = CountdownOverlay(on: screen, from: from, completion: completion)
+    /// Показывает отсчёт на экране и вызывает completion по завершении (или onCancel по Esc).
+    static func run(on screen: NSScreen, from: Int,
+                    onCancel: (() -> Void)? = nil,
+                    completion: @escaping () -> Void) {
+        Self.active?.cancel()
+        let o = CountdownOverlay(on: screen, from: from, onCancel: onCancel, completion: completion)
         // удерживаем до завершения
         Self.active = o
     }
     private static var active: CountdownOverlay?
 
-    private init(on screen: NSScreen, from: Int, completion: @escaping () -> Void) {
+    private init(on screen: NSScreen, from: Int, onCancel: (() -> Void)?, completion: @escaping () -> Void) {
         self.value = from
+        self.onCancel = onCancel
         self.completion = completion
 
         let size: CGFloat = 140
@@ -49,22 +56,48 @@ final class CountdownOverlay {
         p.orderFrontRegardless()
         self.panel = p
 
-        timer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in self?.tick() }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 { // Esc — отмена отсчёта
+                self?.cancel()
+                return nil
+            }
+            return event
+        }
+
+        let t = Timer(timeInterval: 0.7, repeats: true) { [weak self] _ in self?.tick() }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     deinit {
+        cleanup()
+    }
+
+    private func cleanup() {
+        if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
         timer?.invalidate()
+        timer = nil
         panel?.orderOut(nil)
+        panel = nil
+    }
+
+    private func cancel() {
+        guard !finished else { return }
+        finished = true
+        let cancelled = onCancel
+        cleanup()
+        if CountdownOverlay.active === self { CountdownOverlay.active = nil }
+        cancelled?()
     }
 
     private func tick() {
+        guard !finished else { return }
         value -= 1
         if value <= 0 {
-            timer?.invalidate()
-            panel?.orderOut(nil)
-            panel = nil
+            finished = true
             let done = completion
-            CountdownOverlay.active = nil
+            cleanup()
+            if CountdownOverlay.active === self { CountdownOverlay.active = nil }
             done()
         } else {
             label.stringValue = "\(value)"

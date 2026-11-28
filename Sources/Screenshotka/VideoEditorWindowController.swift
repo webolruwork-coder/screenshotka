@@ -21,6 +21,9 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
     private var exportedURL: URL?
     private var exportSession: AVAssetExportSession?
     private var exportTask: Task<Void, Never>?   // отмена нового async-export (macOS 15+) — через cancel Task
+    private var loadTask: Task<Void, Never>?
+    private var isSeekInProgress = false
+    private var pendingSeekTime: CMTime?
     private var convertButton: HoverButton?
     private var cancelButton: HoverButton?
     private var presentationObs: NSKeyValueObservation?
@@ -94,12 +97,15 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
             self.timeline.setPlayhead(time)
             self.loopWithinSelectionIfNeeded(time)
         }
-        Task { await loadAsset() }
+        loadTask = Task { [weak self] in await self?.loadAsset() }
     }
 
     func windowWillClose(_ notification: Notification) {
         guard !finished else { return }
         finished = true
+        loadTask?.cancel()
+        loadTask = nil
+        pendingSeekTime = nil
         presentationObs?.invalidate()
         presentationObs = nil
         if let timeObserver { player.removeTimeObserver(timeObserver) }
@@ -137,6 +143,29 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
         guard end - start > 0.1 else { return }
         if t >= end - 0.03 || t < start - 0.2 {
             player.seek(to: timeline.startTime, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+    }
+
+    /// Коалесинг точных перемоток (Apple QA1820): не ставит в очередь десятки
+    /// параллельных seek на каждый mouseDragged, а доходит до последней целевой позиции.
+    private func seekPlayer(to time: CMTime) {
+        pendingSeekTime = time
+        guard !isSeekInProgress else { return }
+        drainPendingSeek()
+    }
+
+    private func drainPendingSeek() {
+        guard !finished, let target = pendingSeekTime else {
+            isSeekInProgress = false
+            return
+        }
+        pendingSeekTime = nil
+        isSeekInProgress = true
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.drainPendingSeek()
+            }
         }
     }
 
@@ -182,9 +211,9 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
 
         timeline.translatesAutoresizingMaskIntoConstraints = false
         timeline.onChange = { [weak self] in self?.trimChanged() }
-        // Скраб по таймлайну: тащим/кликаем по телу — перематываем плеер на эту позицию.
+        // Скраб по таймлайну: коалесим перемотки, чтобы быстрый drag не забивал HEVC-декодер.
         timeline.onScrub = { [weak self] t in
-            self?.player.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero)
+            self?.seekPlayer(to: t)
         }
         // Любое взаимодействие с таймлайном (скраб или перетаскивание ручек) — ставим
         // плеер на паузу: при выборе диапазона видео не должно играть автоплеем.
@@ -363,6 +392,7 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
             }
         }
         await MainActor.run {
+            guard !self.finished, !Task.isCancelled else { return }
             self.duration = dur
             self.naturalSize = size
             self.videoFPS = fps
@@ -510,6 +540,10 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
             await MainActor.run {
                 self.exportSession = nil
                 self.isExporting = false
+                if !ok {
+                    // Убираем недописанный/битый файл при ошибке или отмене экспорта.
+                    try? FileManager.default.removeItem(at: out)
+                }
                 if self.finished { return }   // окно уже закрыли/отменили
                 if ok {
                     self.exportedURL = out

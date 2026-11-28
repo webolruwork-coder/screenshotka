@@ -148,4 +148,6 @@ struct HotkeyShortcut: Equatable {
 
 extension Notification.Name {
     static let screenshotkaHotkeysChanged = Notification.Name("screenshotkaHotkeysChanged")
+    static let screenshotkaHotkeysSuspend = Notification.Name("screenshotkaHotkeysSuspend")
+    static let screenshotkaHotkeysResume = Notification.Name("screenshotkaHotkeysResume")
 }

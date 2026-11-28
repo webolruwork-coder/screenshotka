@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreImage
 
 /// Холст редактора: базовое изображение + аннотации поверх.
@@ -15,8 +16,17 @@ final class EditorView: NSView, NSTextFieldDelegate {
     private lazy var pixelatedImage: NSImage = makePixelated()
 
     private var annotations: [Annotation] = []
-    private var redoStack: [Annotation] = []
     private var current: Annotation?
+
+    /// История правок холста — системный UndoManager (⌘Z / ⌘⇧Z, «Правка → Отменить»,
+    /// кнопки тулбара). Свой, а не оконный: у поля ввода текста своя отмена набора.
+    private let history: UndoManager = {
+        let m = UndoManager()
+        // Группируем правки сами: одно действие пользователя — один шаг отмены,
+        // независимо от того, в какой такт цикла событий оно попало.
+        m.groupsByEvent = false
+        return m
+    }()
 
     // Геометрия отрисовки.
     private var drawScale: CGFloat = 1
@@ -27,8 +37,7 @@ final class EditorView: NSView, NSTextFieldDelegate {
     private var editingPointImage: CGPoint = .zero
 
     var onChange: (() -> Void)?
-    // Хоткеи редактора (у меню-бар приложения нет меню File/Edit).
-    var onClose: (() -> Void)?
+    // Действия тулбара и хоткеи редактора.
     var onCopy: (() -> Void)?
     var onSave: (() -> Void)?
     var onDone: (() -> Void)?
@@ -42,6 +51,9 @@ final class EditorView: NSView, NSTextFieldDelegate {
     required init?(coder: NSCoder) { fatalError() }
 
     override var isFlipped: Bool { true }
+    /// Холст держит фокус клавиатуры: пункты меню «Правка» ищут обработчика
+    /// с первого ответчика, иначе ⌘Z достаётся окну и не делает ничего.
+    override var acceptsFirstResponder: Bool { true }
 
     // MARK: - Layout
 
@@ -138,8 +150,8 @@ final class EditorView: NSView, NSTextFieldDelegate {
         t.concat()
 
         baseNSImage.draw(in: CGRect(origin: .zero, size: imageSize))
-        for a in annotations { a.draw(pixelated: pixelatedImage) }
-        current?.draw(pixelated: pixelatedImage)
+        for a in annotations { a.draw(pixelated: { self.pixelatedImage }) }
+        current?.draw(pixelated: { self.pixelatedImage })
 
         NSGraphicsContext.restoreGraphicsState()
     }
@@ -194,10 +206,7 @@ final class EditorView: NSView, NSTextFieldDelegate {
         // Отбрасываем «пустые» фигуры.
         let dist = hypot(a.end.x - a.start.x, a.end.y - a.start.y)
         if a.kind != .pen && dist < 3 { needsDisplay = true; return }
-        annotations.append(a)
-        redoStack.removeAll()
-        needsDisplay = true
-        onChange?()
+        apply(annotations + [a], actionName: NSLocalizedString("рисование", comment: "имя действия для «Отменить …»"))
     }
 
     // MARK: - Text editing
@@ -224,15 +233,13 @@ final class EditorView: NSView, NSTextFieldDelegate {
         let str = field.stringValue
         editingField = nil
         field.removeFromSuperview()
+        if window?.firstResponder !== self { window?.makeFirstResponder(self) }
         guard !str.isEmpty else { return }
         let a = Annotation(kind: .text, color: strokeColor, lineWidth: lineWidth)
         a.text = str
         a.fontSize = 28
         a.start = editingPointImage
-        annotations.append(a)
-        redoStack.removeAll()
-        needsDisplay = true
-        onChange?()
+        apply(annotations + [a], actionName: NSLocalizedString("ввод текста", comment: "имя действия для «Отменить …»"))
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
@@ -245,27 +252,30 @@ final class EditorView: NSView, NSTextFieldDelegate {
 
     // MARK: - Keyboard
 
-    /// ⌘Z — отмена, ⌘⇧Z / ⌘Y — повтор. У меню-бар приложения нет меню Edit,
-    /// поэтому ловим хоткеи прямо во вью (через цепочку performKeyEquivalent окна).
+    /// Хоткеи, которых нет в главном меню (⌘S, ⌘↩, зум). Важно: пункт меню
+    /// с таким же сочетанием всегда перехватывает событие раньше вью — даже если
+    /// его некому обработать. Поэтому ⌘Z / ⌘⇧Z / ⌘C / ⌘W живут не здесь,
+    /// а в стандартных действиях undo:/redo:/copy: (см. ниже) и performClose:.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard event.modifierFlags.contains(.command) else {
             return super.performKeyEquivalent(with: event)
         }
-        // Во время ввода текста — отдаём системной отмене/копированию поля.
+        // Во время ввода текста — отдаём системным командам поля.
         if editingField != nil { return super.performKeyEquivalent(with: event) }
+        let code = Int(event.keyCode)
         let key = event.charactersIgnoringModifiers?.lowercased()
-        switch key {
-        case "z":
-            if event.modifierFlags.contains(.shift) { redo() } else { undo() }
+        // Проверяем физический keyCode (чтобы ⌘S / ⌘Y / ⌘Z работали и на русской раскладке).
+        if code == kVK_ANSI_Z || key == "z" {
+            if event.modifierFlags.contains(.shift) { redo(nil) } else { undo(nil) }
             return true
-        case "y":
-            redo(); return true
-        case "w":
-            onClose?(); return true
-        case "c":
-            onCopy?(); return true
-        case "s":
+        }
+        if code == kVK_ANSI_Y || key == "y" {
+            redo(nil); return true
+        }
+        if code == kVK_ANSI_S || key == "s" {
             onSave?(); return true
+        }
+        switch key {
         case "\r", "\u{3}": // ⌘Enter / ⌘Return — «Готово»
             onDone?(); return true
         case "=", "+":      // ⌘+ — приблизить
@@ -281,44 +291,77 @@ final class EditorView: NSView, NSTextFieldDelegate {
 
     // MARK: - Commands
 
-    func undo() {
+    /// Единственная точка изменения набора аннотаций: снимок «до» уходит
+    /// в UndoManager, поэтому отмена и повтор работают для любого действия.
+    private func apply(_ new: [Annotation], actionName: String) {
+        let old = annotations
+        history.beginUndoGrouping()
+        history.registerUndo(withTarget: self) { $0.apply(old, actionName: actionName) }
+        history.setActionName(actionName)
+        history.endUndoGrouping()
+        annotations = new
+        needsDisplay = true
+        onChange?()
+    }
+
+    /// Отмена набора в поле текстовой аннотации — её собственная, как у любого
+    /// текстового поля macOS; пока идёт ввод, ⌘Z откатывает буквы, а не фигуры.
+    private var textUndoManager: UndoManager? { editingField?.currentEditor()?.undoManager }
+
+    var canUndo: Bool { textUndoManager?.canUndo ?? history.canUndo }
+    var canRedo: Bool { textUndoManager?.canRedo ?? history.canRedo }
+
+    /// Стандартное действие «Правка → Отменить» (⌘Z) и кнопка тулбара.
+    @objc func undo(_ sender: Any?) {
+        if let um = textUndoManager, um.canUndo { um.undo(); return }
         commitTextEditing()
-        guard let last = annotations.popLast() else { return }
-        redoStack.append(last)
-        needsDisplay = true
-        onChange?()
+        history.undo()
     }
-    func redo() {
-        guard let a = redoStack.popLast() else { return }
-        annotations.append(a)
-        needsDisplay = true
-        onChange?()
+    /// «Правка → Повторить» (⌘⇧Z, ⌘Y).
+    @objc func redo(_ sender: Any?) {
+        if let um = textUndoManager, um.canRedo { um.redo(); return }
+        history.redo()
     }
+    /// «Правка → Копировать» (⌘C): в редакторе это копия готового снимка.
+    /// Пока редактируется текст, ⌘C достаётся полю — оно выше в цепочке ответчиков.
+    @objc func copy(_ sender: Any?) { onCopy?() }
+
     func clearAll() {
         commitTextEditing()
-        redoStack.append(contentsOf: annotations.reversed())
-        annotations.removeAll()
-        needsDisplay = true
-        onChange?()
+        guard !annotations.isEmpty else { return }
+        apply([], actionName: NSLocalizedString("очистку", comment: "имя действия для «Отменить …»"))
     }
+
+    /// При закрытии окна чистим историю: в её замыканиях лежат снимки
+    /// аннотаций и ссылка на сам холст с картинкой.
+    func discardHistory() { history.removeAllActions() }
 
     // MARK: - Export
 
-    /// Экспорт в нативном разрешении (1:1). Рендер идёт через flipped-вид,
-    /// поэтому база, текст, вектор и размытие совпадают с тем, что видно на экране.
+    /// Экспорт в нативном разрешении (1:1) с сохранением цветового профиля исходного кадра
+    /// (Display P3 / sRGB). Без аннотаций возвращаем оригинал напрямую без перекодирования.
     func render() -> CGImage {
         commitTextEditing()
-        let exporter = ExportCanvas(base: baseNSImage, pixelated: pixelatedImage,
-                                    annotations: annotations, size: imageSize)
+        if annotations.isEmpty { return base }
         let w = Int(imageSize.width.rounded()), h = Int(imageSize.height.rounded())
-        guard w > 0, h > 0,
-              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
-                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                                         isPlanar: false, colorSpaceName: .deviceRGB,
-                                         bytesPerRow: 0, bitsPerPixel: 0) else { return base }
-        rep.size = imageSize
-        exporter.cacheDisplay(in: exporter.bounds, to: rep)
-        return rep.cgImage ?? base
+        guard w > 0, h > 0 else { return base }
+        let cs: CGColorSpace = {
+            if let s = base.colorSpace, s.model == .rgb { return s }
+            return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        }()
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: cs,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return base }
+        // Переворачиваем контекст, чтобы координаты (origin сверху-слева) и шрифты
+        // полностью совпадали с flipped EditorView.
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: 1, y: -1)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        baseNSImage.draw(in: CGRect(origin: .zero, size: imageSize))
+        for a in annotations { a.draw(pixelated: { self.pixelatedImage }) }
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage() ?? base
     }
 
     // MARK: - Helpers
@@ -334,24 +377,13 @@ final class EditorView: NSView, NSTextFieldDelegate {
     }
 }
 
-/// Невидимый flipped-холст для экспорта 1:1: рисует то же, что и редактор, но без вписывания.
-private final class ExportCanvas: NSView {
-    private let base: NSImage
-    private let pixelated: NSImage
-    private let annotations: [Annotation]
-
-    init(base: NSImage, pixelated: NSImage, annotations: [Annotation], size: CGSize) {
-        self.base = base
-        self.pixelated = pixelated
-        self.annotations = annotations
-        super.init(frame: NSRect(origin: .zero, size: size))
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    override var isFlipped: Bool { true }
-
-    override func draw(_ dirtyRect: NSRect) {
-        base.draw(in: bounds)
-        for a in annotations { a.draw(pixelated: pixelated) }
+/// Гашение пунктов «Правки», когда отменять/повторять нечего.
+extension EditorView: NSMenuItemValidation {
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(undo(_:)): return canUndo
+        case #selector(redo(_:)): return canRedo
+        default: return true
+        }
     }
 }

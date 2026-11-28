@@ -82,7 +82,13 @@ enum ImageStore {
         return ctx.makeImage() ?? cg
     }
 
+    /// Декодирование изображения в нативном пиксельном разрешении (потокобезопасно,
+    /// без привязки к AppKit/NSImage — можно вызывать из фоновой задачи).
     static func cgImage(from url: URL) -> CGImage? {
+        if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let cg = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) {
+            return cg
+        }
         guard let image = NSImage(contentsOf: url) else { return nil }
         var rect = NSRect(origin: .zero, size: image.size)
         return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)

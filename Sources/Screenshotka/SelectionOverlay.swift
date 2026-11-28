@@ -34,8 +34,16 @@ final class SelectionOverlayController {
     private var windowSubmode = false   // общий «Пробел → окно» для всех мониторов (видео и область)
     private var activationObserver: NSObjectProtocol?
 
+    private static var pendingCursorResets: [DispatchWorkItem] = []
+
+    static func cancelPendingCursorResets() {
+        pendingCursorResets.forEach { $0.cancel() }
+        pendingCursorResets.removeAll()
+    }
+
     func present(mode: Mode, frozen: [CGDirectDisplayID: CGImage] = [:],
                  completion: @escaping (SelectionResult) -> Void) {
+        Self.cancelPendingCursorResets()
         self.completion = completion
         self.finished = false
         // Активируем приложение, иначе безрамочный оверлей не получает клавиатуру
@@ -117,6 +125,7 @@ final class SelectionOverlayController {
     /// снимает кратковременную «заморозку» движения после варпа.
     private func forceReticleNow() {
         guard !finished, !windows.isEmpty else { return }
+        Self.cancelPendingCursorResets()
         views.forEach { $0.refreshCursor() }
         guard let primary = NSScreen.screens.first else { return }
         let loc = NSEvent.mouseLocation                      // Cocoa: origin внизу-слева
@@ -149,10 +158,14 @@ final class SelectionOverlayController {
 
     /// Возврат стрелки сразу + несколько отложенных повторов: перекрывает гонку с
     /// отложенными cursorUpdate-событиями и задержкой переоценки курсора системой.
+    /// Повторы отменяются при открытии нового оверлея, чтобы не перебить прицел.
     static func resetCursorToArrow() {
+        cancelPendingCursorResets()
         NSCursor.arrow.set()
         for delay in [0.02, 0.08, 0.2] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { NSCursor.arrow.set() }
+            let item = DispatchWorkItem { NSCursor.arrow.set() }
+            pendingCursorResets.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         }
     }
 }
@@ -188,7 +201,6 @@ final class SelectionView: NSView {
 
     private func complete(_ result: SelectionResult) {
         teardown()
-        SelectionOverlayController.resetCursorToArrow()
         onResult?(result)
     }
     private weak var ownerWindow: OverlayWindow?
@@ -244,7 +256,8 @@ final class SelectionView: NSView {
         // курсор остаётся стрелкой до первого движения.
         let cur = activeCursor
         cur.set()
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, !self.dismissed, let window else { return }
             window.makeFirstResponder(self)
             cur.set()
         }

@@ -286,6 +286,7 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         firstPTS = .zero
         firstHostTime = .zero
         pauseTime = nil
+        lastFrame = nil
         lastFrameTime = .zero
         captureError = nil
     }

@@ -290,7 +290,7 @@ final class RecorderBarController {
                 self.updateTimerLabel()
                 // Вернуть кнопку паузы в исходное состояние (если рестарт был с паузы).
                 self.pauseButton.image = NSImage(systemSymbolName: "pause.fill", accessibilityDescription: NSLocalizedString("Пауза", comment: ""))?
-                    .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 16, weight: .regular))
+                    .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .regular))
                 self.pauseButton.toolTip = NSLocalizedString("Пауза", comment: "")
             } catch {
                 self.recorder.onStopped?(nil)

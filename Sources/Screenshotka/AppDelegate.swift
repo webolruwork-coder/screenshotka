@@ -67,6 +67,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NotificationCenter.default.addObserver(self, selector: #selector(hotkeysChanged),
                                                name: .screenshotkaHotkeysChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(hotkeysSuspend),
+                                               name: .screenshotkaHotkeysSuspend, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(hotkeysResume),
+                                               name: .screenshotkaHotkeysResume, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(openSettings),
                                                name: .screenshotkaOpenSettings, object: nil)
         // Диагностический self-test обновлений (только когда задан SK_UPDATE_SELFTEST).
@@ -105,8 +109,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Главное меню приложения. У menubar-приложения его обычно нет, из-за чего
     /// стандартные хоткеи (⌘W — закрыть, ⌘C/⌘V/⌘X/⌘A в текстовых полях, ⌘Z) не
     /// работают ни в одном окне. Пункты с nil-target маршрутизируются по цепочке
-    /// первого ответчика; если их никто не обрабатывает — пункт гаснет и хоткей
-    /// уходит дальше (в performKeyEquivalent вью, напр. в редакторе изображения).
+    /// первого ответчика — начиная с него, а не с окна.
+    /// ВАЖНО: пункт меню перехватывает своё сочетание раньше любого вью и «съедает»
+    /// его, даже если обработчика не нашлось. Поэтому окна не ловят эти хоткеи сами,
+    /// а реализуют стандартные действия (undo:/redo:/copy:) — см. EditorView.
     private func buildMainMenu() -> NSMenu {
         let main = NSMenu()
 
@@ -134,7 +140,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let editItem = NSMenuItem()
         let editMenu = NSMenu(title: NSLocalizedString("Правка", comment: ""))
         editMenu.addItem(withTitle: NSLocalizedString("Отменить", comment: ""), action: Selector(("undo:")), keyEquivalent: "z")
-        let redo = editMenu.addItem(withTitle: NSLocalizedString("Повторить", comment: ""), action: Selector(("redo:")), keyEquivalent: "z")
+        // Заглавная «Z» — как в системных меню: сочетание сверяется с символом
+        // события буквально, а ⇧ даёт именно «Z».
+        let redo = editMenu.addItem(withTitle: NSLocalizedString("Повторить", comment: ""), action: Selector(("redo:")), keyEquivalent: "Z")
         redo.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: NSLocalizedString("Вырезать", comment: ""), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
@@ -245,6 +253,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
     }
 
+    @objc private func hotkeysSuspend() {
+        hotkeys.unregisterAll()
+    }
+
+    @objc private func hotkeysResume() {
+        setupHotkeys()
+    }
+
     // MARK: - Capture flow
 
     private var canSelectCapture: Bool {
@@ -285,12 +301,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // и смена стрелки на прицел после этой паузы читается глазом как «скачок» курсора.
             SelectionView.reticleCursor.set()
             // Заморозка: сначала снимаем все экраны, затем показываем оверлей с «застывшим» кадром.
+            let screens: [(CGDirectDisplayID, NSScreen)] = NSScreen.screens.compactMap { s in
+                s.displayID.map { ($0, s) }
+            }
             Task { [weak self] in
                 var frozen: [CGDirectDisplayID: CGImage] = [:]
-                for screen in NSScreen.screens {
-                    if let id = screen.displayID,
-                       // Без курсора: иначе он «вмерзает» в кадр в точке нажатия хоткея.
-                       let img = try? await ScreenCapturer.captureFullscreen(screen: screen, showsCursor: false) {
+                for (id, screen) in screens {
+                    // Без курсора: иначе он «вмерзает» в кадр в точке нажатия хоткея.
+                    if let img = try? await ScreenCapturer.captureFullscreen(screen: screen, showsCursor: false) {
                         frozen[id] = img
                     }
                 }
@@ -316,7 +334,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .image(let cg, let scale):
                 self?.handleAreaCaptured(cg, purpose: purpose, scale: scale)   // заморозка — кадр готов
             case .area(let rect, let screen):
-                Task { [weak self] in await self?.performAreaCapture(rect: rect, screen: screen, purpose: purpose) }
+                let scale = screen.backingScaleFactor
+                Task { [weak self] in await self?.performAreaCapture(rect: rect, screen: screen, scale: scale, purpose: purpose) }
             case .window(let id):
                 // Пробел в оверлее области → выбор окна (как ⌘⇧4 → Пробел). Purpose
                 // сохраняем: «снять область в буфер» + Пробел копирует снимок окна и т.д.
@@ -346,7 +365,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
         guard let screen else { return }
-        Task { await performFullscreenCapture(screen: screen) }
+        let scale = screen.backingScaleFactor
+        Task { await performFullscreenCapture(screen: screen, scale: scale) }
     }
 
     /// Прокрутка захвата: длинный снимок прокручиваемого окна.
@@ -443,9 +463,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // «Занято» на время отсчёта и асинхронного старта: иначе повторный хоткей
         // в этом окне открывал бы второй выбор области и второй recorder.start.
         pendingRecording = true
-        // Обратный отсчёт перед стартом (по настройке).
+        // Обратный отсчёт перед стартом (по настройке). Esc — отмена.
         if Settings.shared.showCountdown {
-            CountdownOverlay.run(on: screen, from: 3) { [weak self] in
+            CountdownOverlay.run(on: screen, from: 3, onCancel: { [weak self] in
+                self?.finishRecording(nil)
+            }) { [weak self] in
                 self?.startRecording(rect: rect, screen: screen, opts: opts)
             }
         } else {
@@ -577,7 +599,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 let cg = thumb ?? Self.placeholderThumbnail()
-                let panel = PreviewPanel(image: cg, dragURL: url, videoDuration: duration)
+                let panel = PreviewPanel(image: cg, dragURL: url, videoDuration: duration,
+                                         avoiding: self.previews.map(\.frame))
                 panel.onCopy = { ImageStore.copyFileToClipboard(url) }
                 panel.onSave = { ImageStore.saveVideoWithDialog(url) }
                 panel.onAnnotate = { [weak self, weak panel] in
@@ -690,11 +713,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// приложения над чужими: если для области `area` это изменило бы кадр (чужое окно
     /// лежало над его окном), активность возвращаем только ПОСЛЕ снимка
     /// (restoreFrontmostAfterCapture), иначе в кадр всплывает не то окно.
-    private func restoreFrontmostBeforeCapture(waitNanos: UInt64, area: CGRect? = nil) async {
+    private func restoreFrontmostBeforeCapture(waitNanos: UInt64, area: CGRect? = nil, targetWindowPID: pid_t? = nil) async {
         let restored = await MainActor.run { () -> Bool in
             guard let prev = frontmostBeforeOverlay, !prev.isTerminated,
                   prev.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
                 frontmostBeforeOverlay = nil
+                return false
+            }
+            if let targetWindowPID, prev.processIdentifier != targetWindowPID {
                 return false
             }
             if let area, ScreenCapturer.activationWouldRaise(pid: prev.processIdentifier, into: area,
@@ -713,39 +739,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         prev.activate()
     }
 
-    private func performAreaCapture(rect: CGRect, screen: NSScreen, purpose: AreaCapturePurpose = .standard) async {
+    private func performAreaCapture(rect: CGRect, screen: NSScreen, scale: CGFloat, purpose: AreaCapturePurpose = .standard) async {
         await restoreFrontmostBeforeCapture(waitNanos: 150_000_000, area: rect)
         do {
             let cg = try await ScreenCapturer.capture(rectInScreen: rect, on: screen)
-            let scale = screen.backingScaleFactor
             await MainActor.run { self.restoreFrontmostAfterCapture(); self.handleAreaCaptured(cg, purpose: purpose, scale: scale) }
         } catch { await MainActor.run { self.restoreFrontmostAfterCapture(); self.handleError(error) } }
     }
 
     private func performWindowCapture(_ id: CGWindowID, purpose: AreaCapturePurpose = .standard) async {
+        // Масштаб и владелец окна — экрана, на котором реально находится окно (mixed-DPI),
+        // а не NSScreen.main: иначе и захват, и опция «1×» работали в неверном масштабе.
+        let (targetPID, scale) = await MainActor.run { () -> (pid_t?, CGFloat) in
+            let info = ScreenCapturer.onscreenWindows().first { $0.id == id }
+            let screen = info.flatMap { win in
+                NSScreen.screens.max { a, b in
+                    let ia = a.frame.intersection(win.frameCocoa), ib = b.frame.intersection(win.frameCocoa)
+                    return ia.width * ia.height < ib.width * ib.height
+                }
+            }
+            return (info?.pid, screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+        }
         // Дольше, чем у области: кроссфейд «светофора» и дорастание полной тени
         // занимают ~0.3–0.4 с (замерено: на 300 мс кнопки ловились полунасыщенными).
-        await restoreFrontmostBeforeCapture(waitNanos: 550_000_000)
-        // Масштаб — экрана, на котором реально находится окно (mixed-DPI),
-        // а не NSScreen.main: иначе опция «1×» уменьшала бы не тот кадр.
-        let windowFrame = ScreenCapturer.onscreenWindows().first { $0.id == id }?.frameCocoa
-        let screen = windowFrame.flatMap { f in
-            NSScreen.screens.max { a, b in
-                let ia = a.frame.intersection(f), ib = b.frame.intersection(f)
-                return ia.width * ia.height < ib.width * ib.height
-            }
-        }
-        let scale = screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        // Ждём только если снимаемое окно действительно принадлежит ранее активному приложению.
+        await restoreFrontmostBeforeCapture(waitNanos: 550_000_000, targetWindowPID: targetPID)
         do {
-            let cg = try await ScreenCapturer.capture(windowID: id)
-            await MainActor.run { self.handleAreaCaptured(cg, purpose: purpose, scale: scale) }
-        } catch { await MainActor.run { self.handleError(error) } }
+            let cg = try await ScreenCapturer.capture(windowID: id, scale: scale)
+            await MainActor.run { self.restoreFrontmostAfterCapture(); self.handleAreaCaptured(cg, purpose: purpose, scale: scale) }
+        } catch { await MainActor.run { self.restoreFrontmostAfterCapture(); self.handleError(error) } }
     }
 
-    private func performFullscreenCapture(screen: NSScreen) async {
+    private func performFullscreenCapture(screen: NSScreen, scale: CGFloat) async {
         do {
             let cg = try await ScreenCapturer.captureFullscreen(screen: screen)
-            let scale = screen.backingScaleFactor
             await MainActor.run { self.handleCaptured(cg, scale: scale) }
         } catch { await MainActor.run { self.handleError(error) } }
     }
@@ -802,7 +829,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showPreview(_ cg: CGImage, scale: CGFloat = 2, pinned: Bool = false, dragURL: URL? = nil) {
-        let panel = PreviewPanel(image: cg, initiallyPinned: pinned, dragURL: dragURL)
+        let panel = PreviewPanel(image: cg, initiallyPinned: pinned, dragURL: dragURL,
+                                 avoiding: previews.map(\.frame))
         panel.onCopy = { ImageStore.copyToClipboard(cg) }
         panel.onSave = { ImageStore.saveWithDialog(cg, scale: scale) }
         panel.onAnnotate = { [weak self, weak panel] in
@@ -817,7 +845,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showCopyConfirmation(_ cg: CGImage, scale: CGFloat = 2, force: Bool = false) {
         guard force || Settings.shared.showPreview else { return }
-        let panel = PreviewPanel(image: cg)
+        let panel = PreviewPanel(image: cg, avoiding: previews.map(\.frame))
         // Окно живёт ~6 c — кнопки должны работать (раньше при 0.7 c было незаметно).
         panel.onCopy = { ImageStore.copyToClipboard(cg) }
         panel.onSave = { ImageStore.saveWithDialog(cg, scale: scale) }

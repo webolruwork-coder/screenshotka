@@ -10,6 +10,8 @@ final class EditorWindowController: NSWindowController {
     private var widthButtons: [HoverButton] = []
     private var colorWell: HoverButton?
     private var colorPopover: NSPopover?
+    private var undoButton: HoverButton?
+    private var redoButton: HoverButton?
     var onClose: (() -> Void)?
 
     private let palette: [NSColor] = [
@@ -26,8 +28,9 @@ final class EditorWindowController: NSWindowController {
         // Размер окна под изображение, но не больше экрана.
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let maxW = screen.width * 0.9, maxH = screen.height * 0.9 - 60
-        let ar = CGFloat(image.width) / CGFloat(image.height)
-        var w = min(CGFloat(image.width), maxW)
+        let imgW = max(1, CGFloat(image.width)), imgH = max(1, CGFloat(image.height))
+        let ar = imgW / imgH
+        var w = min(imgW, maxW)
         var h = w / ar
         if h > maxH { h = maxH; w = h * ar }
         let toolbarH: CGFloat = 52
@@ -49,12 +52,16 @@ final class EditorWindowController: NSWindowController {
         selectTool(Settings.shared.lastTool)
         selectColor(Settings.shared.lastColor)
         selectWidth(Settings.shared.lastWidthIndex)
-        // Хоткеи: ⌘W — закрыть, ⌘C — копировать, ⌘S — сохранить, ⌘↩ — готово.
-        editor.onClose = { [weak self] in self?.window?.performClose(nil) }
+        // Хоткеи: ⌘C — копировать, ⌘S — сохранить, ⌘↩ — готово.
+        // (⌘Z/⌘⇧Z и ⌘W приходят из главного меню по цепочке ответчиков.)
         editor.onCopy = { [weak self] in self?.copy() }
         editor.onSave = { [weak self] in self?.save() }
         editor.onDone = { [weak self] in self?.done() }
+        editor.onChange = { [weak self] in self?.syncHistoryButtons() }
+        syncHistoryButtons()
         window.delegate = self
+        // Холст — первый ответчик: иначе «Правка → Отменить» (⌘Z) уходит окну.
+        window.initialFirstResponder = editor
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -107,8 +114,10 @@ final class EditorWindowController: NSWindowController {
         }
 
         // Действия.
-        let undoB = iconButton(symbol: "arrow.uturn.backward", tooltip: NSLocalizedString("Отменить", comment: "")) { [weak self] in self?.editor.undo() }
-        let redoB = iconButton(symbol: "arrow.uturn.forward", tooltip: NSLocalizedString("Повторить", comment: "")) { [weak self] in self?.editor.redo() }
+        let undoB = iconButton(symbol: "arrow.uturn.backward", tooltip: NSLocalizedString("Отменить", comment: "")) { [weak self] in self?.editor.undo(nil); self?.syncHistoryButtons() }
+        let redoB = iconButton(symbol: "arrow.uturn.forward", tooltip: NSLocalizedString("Повторить", comment: "")) { [weak self] in self?.editor.redo(nil); self?.syncHistoryButtons() }
+        undoButton = undoB
+        redoButton = redoB
         let clearB = iconButton(symbol: "trash", tooltip: NSLocalizedString("Очистить", comment: "")) { [weak self] in self?.editor.clearAll() }
 
         let copyB = iconButton(symbol: "doc.on.doc", tooltip: NSLocalizedString("Копировать", comment: "")) { [weak self] in self?.copy() }
@@ -236,18 +245,27 @@ final class EditorWindowController: NSWindowController {
         colorWell?.layer?.backgroundColor = color.cgColor
     }
     private func selectWidth(_ index: Int) {
-        editor.lineWidth = widths[index].1
-        Settings.shared.lastWidthIndex = index
+        let safeIndex = max(0, min(index, widths.count - 1))
+        editor.lineWidth = widths[safeIndex].1
+        Settings.shared.lastWidthIndex = safeIndex
         // Толщина — всегда монохромна (никогда accent), чтобы не путалась с color-well.
         // Активная: яркая точка + нейтральная подложка. Неактивные: приглушённые.
         for (i, b) in widthButtons.enumerated() {
-            b.layer?.backgroundColor = (i == index) ? NSColor(white: 1, alpha: 0.13).cgColor : NSColor.clear.cgColor
-            b.restingTint = (i == index) ? Theme.textPrimary : Theme.textSecondary
+            b.layer?.backgroundColor = (i == safeIndex) ? NSColor(white: 1, alpha: 0.13).cgColor : NSColor.clear.cgColor
+            b.restingTint = (i == safeIndex) ? Theme.textPrimary : Theme.textSecondary
             b.contentTintColor = b.restingTint
         }
     }
 
     // MARK: - Actions
+
+    /// Кнопки отмены/повтора гаснут, когда откатывать нечего (как пункты меню).
+    private func syncHistoryButtons() {
+        for (b, on) in [(undoButton, editor.canUndo), (redoButton, editor.canRedo)] {
+            b?.isEnabled = on
+            b?.alphaValue = on ? 1 : 0.35
+        }
+    }
 
     private func copy() {
         ImageStore.copyToClipboard(editor.render())
@@ -266,9 +284,13 @@ final class EditorWindowController: NSWindowController {
     func present() {
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+        window?.makeFirstResponder(editor)
     }
 }
 
 extension EditorWindowController: NSWindowDelegate {
-    func windowWillClose(_ notification: Notification) { onClose?() }
+    func windowWillClose(_ notification: Notification) {
+        editor.discardHistory()   // в замыканиях отмены — снимки аннотаций и сам холст
+        onClose?()
+    }
 }

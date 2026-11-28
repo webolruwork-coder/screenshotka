@@ -13,6 +13,7 @@ final class PreviewPanel: NSPanel {
     private var dragURL: URL?
     private let videoDuration: Double?
     private var dismissTimer: Timer?
+    private var copyDismissWork: DispatchWorkItem?
     private let thumbView: DraggableImageView
     private let controls = PassthroughView()
     private let infoBar = NSView()
@@ -27,7 +28,8 @@ final class PreviewPanel: NSPanel {
     /// Фиксированный размер плашки (как в CleanShot) — не зависит от пропорций снимка.
     private static let fixedSize = NSSize(width: 224, height: 148)
 
-    init(image: CGImage, initiallyPinned: Bool = false, dragURL: URL? = nil, videoDuration: Double? = nil) {
+    init(image: CGImage, initiallyPinned: Bool = false, dragURL: URL? = nil,
+         videoDuration: Double? = nil, avoiding existingFrames: [NSRect] = []) {
         self.image = image
         self.dragURL = dragURL
         self.videoDuration = videoDuration
@@ -52,7 +54,7 @@ final class PreviewPanel: NSPanel {
         delegate = self
 
         buildUI(thumb: thumb)
-        present(size: thumb)
+        present(size: thumb, avoiding: existingFrames)
         if initiallyPinned {
             revealControls(true)
             pinButton?.image = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: NSLocalizedString("Закрепить", comment: ""))?
@@ -65,6 +67,7 @@ final class PreviewPanel: NSPanel {
     }
 
     deinit {
+        copyDismissWork?.cancel()
         dismissTimer?.invalidate()
     }
 
@@ -102,19 +105,31 @@ final class PreviewPanel: NSPanel {
         thumbView.onClick = { [weak self] in self?.onAnnotate?() }
         thumbView.onMoved = { [weak self] in self?.persistOrigin() }
         thumbView.dragURL = self.dragURL
+        thumbView.onResolveDragURL = { [weak self] in
+            guard let self else { return nil }
+            if let url = self.dragURL { return url }
+            let url = ImageStore.dragFile(for: self.image)
+            self.dragURL = url
+            self.thumbView.dragURL = url
+            return url
+        }
         if self.dragURL == nil {
             // Файл для drag-and-drop готовим в фоне: PNG-кодирование Retina-кадра
             // занимает сотни мс — в init это фризило UI после каждого снимка.
             Task.detached(priority: .userInitiated) { [weak self, image] in
                 let url = ImageStore.dragFile(for: image)
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.dragURL == nil else { return }
                     self.dragURL = url
                     self.thumbView.dragURL = url
                 }
             }
         }
-        thumbView.onDragBegan = { [weak self] in self?.dismissTimer?.invalidate() }
+        thumbView.onDragBegan = { [weak self] in
+            self?.dismissTimer?.invalidate()
+            self?.copyDismissWork?.cancel()
+            self?.copyDismissWork = nil
+        }
         thumbView.onDragEnded = { [weak self] in
             guard let self else { return }
             if !self.pinned, !self.hovering { self.scheduleDismiss() }
@@ -281,12 +296,18 @@ final class PreviewPanel: NSPanel {
         pill.setAccessibilityLabel(NSLocalizedString("Скопировано", comment: ""))
     }
 
-    /// Копирование: успех (зелёная плашка с галочкой) → автоскрытие.
+    /// Копирование: успех (зелёная плашка с галочкой) → автоскрытие (отменяется при пине/драге/редактировании).
     private func copyTapped(_ pill: HoverButton) {
         dismissTimer?.invalidate()
+        copyDismissWork?.cancel()
         onCopy?()
         applySuccessStyle(to: pill)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in self?.onClose?() }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.pinned else { return }
+            self.onClose?()
+        }
+        copyDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
     }
 
     func showCopiedAndDismiss(_ completion: (() -> Void)? = nil) {
@@ -327,6 +348,8 @@ final class PreviewPanel: NSPanel {
         pinned.toggle()
         if pinned {
             dismissTimer?.invalidate()
+            copyDismissWork?.cancel()
+            copyDismissWork = nil
         } else if !hovering {
             scheduleDismiss()
         }
@@ -338,23 +361,55 @@ final class PreviewPanel: NSPanel {
 
     // MARK: - Positioning & persistence
 
-    private func present(size: NSSize) {
-        setFrameOrigin(targetOrigin(for: size))
+    private func present(size: NSSize, avoiding existingFrames: [NSRect]) {
+        setFrameOrigin(targetOrigin(for: size, avoiding: existingFrames))
         trackingMoves = true
         alphaValue = 1
         orderFrontRegardless()
     }
 
-    private func targetOrigin(for size: NSSize) -> NSPoint {
+    private func targetOrigin(for size: NSSize, avoiding existingFrames: [NSRect]) -> NSPoint {
+        let base: NSPoint
+        let vf: NSRect
         if let saved = Settings.shared.previewOrigin {
             let r = NSRect(origin: saved, size: size)
             if let screen = NSScreen.screens.first(where: { $0.visibleFrame.intersects(r) }) {
-                return clamp(origin: saved, size: size, into: screen.visibleFrame)
+                vf = screen.visibleFrame
+                base = clamp(origin: saved, size: size, into: vf)
+            } else {
+                vf = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+                    ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+                base = NSPoint(x: vf.minX + 24, y: vf.minY + 24)
+            }
+        } else {
+            vf = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+                ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+            base = NSPoint(x: vf.minX + 24, y: vf.minY + 24)
+        }
+
+        // Если на этой позиции уже стоит превью (например, закреплённое), сдвигаем вверх/вправо,
+        // чтобы плашки не накрывали друг друга полностью.
+        guard !existingFrames.isEmpty else { return base }
+        let gap: CGFloat = 12
+        var candidate = base
+        for _ in 0..<12 {
+            let rect = NSRect(origin: candidate, size: size)
+            let overlaps = existingFrames.contains { $0.intersects(rect.insetBy(dx: -4, dy: -4)) }
+            if !overlaps { return candidate }
+            let nextY = candidate.y + size.height + gap
+            if nextY + size.height <= vf.maxY {
+                candidate.y = nextY
+            } else {
+                let nextX = candidate.x + size.width + gap
+                if nextX + size.width <= vf.maxX {
+                    candidate = NSPoint(x: nextX, y: base.y)
+                } else {
+                    // Запасной лёгкий каскад, если экран совсем забит.
+                    return clamp(origin: NSPoint(x: base.x + 20, y: base.y + 20), size: size, into: vf)
+                }
             }
         }
-        let vf = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        return NSPoint(x: vf.minX + 24, y: vf.minY + 24)
+        return candidate
     }
 
     private func clamp(origin: NSPoint, size: NSSize, into vf: NSRect) -> NSPoint {
@@ -373,12 +428,16 @@ final class PreviewPanel: NSPanel {
     private func scheduleDismiss() {
         guard !pinned else { return }
         dismissTimer?.invalidate()
-        dismissTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { [weak self] _ in
+        let t = Timer(timeInterval: 6.0, repeats: false) { [weak self] _ in
             self?.onClose?()
         }
+        RunLoop.main.add(t, forMode: .common)
+        dismissTimer = t
     }
 
     func dismissAnimated(_ completion: (() -> Void)? = nil) {
+        copyDismissWork?.cancel()
+        copyDismissWork = nil
         dismissTimer?.invalidate()
         trackingMoves = false
         NSAnimationContext.runAnimationGroup({ ctx in
@@ -451,11 +510,13 @@ final class HoverButton: NSButton {
         if isEnabled { NSCursor.pointingHand.set() } else { super.cursorUpdate(with: event) }
     }
     override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }   // выключенная кнопка не подсвечивается
         contentTintColor = hoverTint
         if let h = hoverBackground { layer?.backgroundColor = h }
         if hoverScale != 1.0 { layer?.transform = CATransform3DMakeScale(hoverScale, hoverScale, 1) }
     }
     override func mouseExited(with event: NSEvent) {
+        guard isEnabled else { return }
         contentTintColor = restingTint
         if hoverBackground != nil { layer?.backgroundColor = restingBackground }
         if hoverScale != 1.0 { layer?.transform = CATransform3DIdentity }
@@ -470,6 +531,7 @@ final class DraggableImageView: NSImageView, NSDraggingSource {
     var onMoved: (() -> Void)?
     var onDragBegan: (() -> Void)?
     var onDragEnded: (() -> Void)?
+    var onResolveDragURL: (() -> URL?)?
     var dragURL: URL?
     private var dragging = false
     private var externalDragging = false
@@ -513,8 +575,10 @@ final class DraggableImageView: NSImageView, NSDraggingSource {
         let distance = hypot(currentPoint.x - mouseDownPoint.x, currentPoint.y - mouseDownPoint.y)
         guard dragging || distance >= dragThreshold else { return }
 
-        if !event.modifierFlags.contains(.option), let dragURL {
-            beginExternalDrag(with: dragURL, event: event)
+        if !event.modifierFlags.contains(.option) {
+            if let url = dragURL ?? onResolveDragURL?() {
+                beginExternalDrag(with: url, event: event)
+            }
             return
         }
 

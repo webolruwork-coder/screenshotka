@@ -54,7 +54,9 @@ final class Annotation {
     }
 
     /// Рисует аннотацию в текущем (перевёрнутом, origin сверху-слева) графическом контексте.
-    func draw(pixelated: NSImage?) {
+    /// `pixelated` передаётся лениво, чтобы не запускать CoreImage-фильтр на весь кадр,
+    /// пока пользователь не использует инструмент размытия.
+    func draw(pixelated: () -> NSImage?) {
         color.setStroke()
         color.setFill()
 
@@ -77,7 +79,7 @@ final class Annotation {
             color.withAlphaComponent(0.35).setFill()
             NSBezierPath(rect: r).fill()
         case .blur:
-            guard let px = pixelated else { break }
+            guard let px = pixelated() else { break }
             let r = normalizedRect
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(rect: r).addClip()

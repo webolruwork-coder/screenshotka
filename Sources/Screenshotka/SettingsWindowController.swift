@@ -2,7 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 
 /// Нативное окно настроек macOS с системным toolbar и стандартными controls.
-final class SettingsWindowController: NSWindowController, NSToolbarDelegate {
+final class SettingsWindowController: NSWindowController, NSToolbarDelegate, NSWindowDelegate {
 
     private enum Pane: CaseIterable {
         case general
@@ -53,10 +53,21 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate {
         window.toolbarStyle = .preference
         window.center()
         super.init(window: window)
+        window.delegate = self
 
         configureToolbar()
         buildLayout()
         select(.general)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        // Сбрасываем фокус, чтобы активный ShortcutRecorderButton вышел из режима записи
+        // и вернул глобальные хоткеи (окно не освобождается при закрытии).
+        window?.makeFirstResponder(nil)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        window?.makeFirstResponder(nil)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -686,6 +697,26 @@ private final class CheckboxHandler: NSObject {
 private final class ShortcutRecorderButton: NSButton {
     private let hotkeyAction: HotkeyAction
     private var recording = false
+    private var keyMonitor: Any?
+    private static var hotkeysSuspended = false
+
+    private static let reservedSingleCmdKeys: Set<Int> = [
+        kVK_ANSI_Q, kVK_ANSI_W, kVK_ANSI_H, kVK_ANSI_M,
+        kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_X, kVK_ANSI_Z, kVK_ANSI_A,
+        kVK_ANSI_Comma, kVK_Tab,
+    ]
+
+    private static func suspendGlobalHotkeys() {
+        guard !hotkeysSuspended else { return }
+        hotkeysSuspended = true
+        NotificationCenter.default.post(name: .screenshotkaHotkeysSuspend, object: nil)
+    }
+
+    private static func resumeGlobalHotkeys() {
+        guard hotkeysSuspended else { return }
+        hotkeysSuspended = false
+        NotificationCenter.default.post(name: .screenshotkaHotkeysResume, object: nil)
+    }
 
     init(action: HotkeyAction) {
         self.hotkeyAction = action
@@ -704,27 +735,63 @@ private final class ShortcutRecorderButton: NSButton {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    deinit {
+        removeKeyMonitor()
+        if recording { Self.resumeGlobalHotkeys() }
+    }
+
     override var acceptsFirstResponder: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil, recording {
+            stopRecording(restoreHotkeys: true)
+        }
+    }
 
     // Потеря фокуса (клик мимо, смена вкладки) — выходим из режима записи,
     // иначе кнопка навсегда зависает в «Нажмите сочетание…» и позже ловит случайные клавиши.
     override func resignFirstResponder() -> Bool {
         if recording {
-            recording = false
-            updateTitle()
+            stopRecording(restoreHotkeys: true)
         }
         return super.resignFirstResponder()
     }
 
+    private func removeKeyMonitor() {
+        if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
+    }
+
     @objc private func startRecording() {
-        recording = true
+        // Сначала передаём фокус себе, чтобы предыдущая активная кнопка (если была)
+        // завершила запись и вызвала resume ДО нашего suspend.
         window?.makeFirstResponder(self)
+        recording = true
+        Self.suspendGlobalHotkeys()
+        removeKeyMonitor()
+        // Локальный монитор ловит все нажатия ДО главного меню (⌘Q/⌘W/⌘C/⌘Z/⌘⇧Z),
+        // чтобы при записи хоткея не закрывалось окно настроек и не выходило приложение.
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.recording, event.window === self.window else { return event }
+            self.handleShortcutEvent(event)
+            return nil
+        }
         setDisplayTitle(NSLocalizedString("Нажмите сочетание…", comment: ""), color: .controlAccentColor, font: .systemFont(ofSize: 13, weight: .medium))
+    }
+
+    private func stopRecording(restoreHotkeys: Bool, success: Bool = false) {
+        recording = false
+        removeKeyMonitor()
+        if restoreHotkeys { Self.resumeGlobalHotkeys() }
+        updateTitle(success: success)
     }
 
     /// Сброс хоткея (крестик справа от сочетания).
     @objc func clearHotkey() {
+        window?.makeFirstResponder(nil)   // закрываем запись на любой активной строке
         recording = false
+        removeKeyMonitor()
+        Self.hotkeysSuspended = false
         Settings.shared.setHotkey(HotkeyShortcut(keyCode: 0, modifiers: 0), for: hotkeyAction)
         updateTitle()
     }
@@ -734,18 +801,29 @@ private final class ShortcutRecorderButton: NSButton {
             super.keyDown(with: event)
             return
         }
+        handleShortcutEvent(event)
+    }
+
+    private func handleShortcutEvent(_ event: NSEvent) {
         if event.keyCode == kVK_Escape {
-            recording = false
-            updateTitle()
+            stopRecording(restoreHotkeys: true)
             return
         }
         if event.keyCode == kVK_Delete || event.keyCode == kVK_ForwardDelete {
-            Settings.shared.setHotkey(HotkeyShortcut(keyCode: 0, modifiers: 0), for: hotkeyAction)
             recording = false
+            removeKeyMonitor()
+            Self.hotkeysSuspended = false
+            Settings.shared.setHotkey(HotkeyShortcut(keyCode: 0, modifiers: 0), for: hotkeyAction)
             updateTitle()
             return
         }
         guard let shortcut = HotkeyShortcut.from(event: event), shortcut.isUsable else {
+            NSSound.beep()
+            return
+        }
+        // Не даём повесить глобальный хоткей на базовые системные ⌘-сочетания (⌘Q/⌘W/⌘C…).
+        if shortcut.modifiers == Int(cmdKey) && Self.reservedSingleCmdKeys.contains(shortcut.keyCode) {
+            showTemporaryMessage(NSLocalizedString("Зарезервировано", comment: ""), color: .systemRed)
             NSSound.beep()
             return
         }
@@ -762,8 +840,10 @@ private final class ShortcutRecorderButton: NSButton {
             NSSound.beep()
             return
         }
-        Settings.shared.setHotkey(shortcut, for: hotkeyAction)
         recording = false
+        removeKeyMonitor()
+        Self.hotkeysSuspended = false
+        Settings.shared.setHotkey(shortcut, for: hotkeyAction)
         updateTitle(success: true)
     }
 

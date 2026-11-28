@@ -60,11 +60,20 @@ actor ThumbnailCache {
         let image: NSImage; let mtime: Date
         init(_ image: NSImage, _ mtime: Date) { self.image = image; self.mtime = mtime }
     }
+    private final class DurationEntry {
+        let duration: Double; let mtime: Date
+        init(_ duration: Double, _ mtime: Date) { self.duration = duration; self.mtime = mtime }
+    }
     /// NSCache: ограничиваем число превью и авто-вытесняем под давлением памяти,
     /// чтобы кэш не рос без предела на больших историях.
     private let cache: NSCache<NSURL, Entry> = {
         let c = NSCache<NSURL, Entry>()
         c.countLimit = 300
+        return c
+    }()
+    private let durationCache: NSCache<NSURL, DurationEntry> = {
+        let c = NSCache<NSURL, DurationEntry>()
+        c.countLimit = 500
         return c
     }()
 
@@ -74,6 +83,13 @@ actor ThumbnailCache {
     }
     func set(_ url: URL, mtime: Date, image: NSImage) {
         cache.setObject(Entry(image, mtime), forKey: url as NSURL)
+    }
+    func getDuration(_ url: URL, mtime: Date) -> Double? {
+        guard let e = durationCache.object(forKey: url as NSURL), e.mtime == mtime else { return nil }
+        return e.duration
+    }
+    func setDuration(_ url: URL, mtime: Date, duration: Double) {
+        durationCache.setObject(DurationEntry(duration, mtime), forKey: url as NSURL)
     }
 }
 
@@ -92,10 +108,12 @@ final class HistoryPanel: NSPanel {
 
     // State
     var allEntries: [HistoryEntry] = []
+    private var filteredEntries: [HistoryEntry] = []
     var filter: FilterTab = .all
     var selectedIndex: Int? = nil
     private var toastView: ToastView?
     private var reloadGeneration = 0
+    private var durationTask: Task<Void, Never>?
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
 
@@ -137,8 +155,7 @@ final class HistoryPanel: NSPanel {
 
     func show(near button: NSStatusBarButton?) {
         reload()
-        let screen = screenFor(button: button)
-        let vf = screen.visibleFrame
+        let vf = screenFor(button: button)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let w = min(vf.width - 32, max(900, vf.width * 0.85))
         setContentSize(NSSize(width: w, height: Self.windowHeight))
         let x = vf.midX - w / 2
@@ -175,11 +192,13 @@ final class HistoryPanel: NSPanel {
     }
 
     override func orderOut(_ sender: Any?) {
+        durationTask?.cancel(); durationTask = nil
         removeClickMonitors()
         super.orderOut(sender)
     }
 
     override func close() {
+        durationTask?.cancel(); durationTask = nil
         removeClickMonitors()
         super.close()
     }
@@ -190,16 +209,22 @@ final class HistoryPanel: NSPanel {
     }
 
     func reload(from folder: URL = Settings.shared.saveFolder) {
+        durationTask?.cancel(); durationTask = nil
         reloadGeneration += 1
         let generation = reloadGeneration
         selectedIndex = nil
         // Перечисление папки (сотни файлов, сетевые диски) — не на главном потоке:
         // раньше каждое открытие панели фризило весь UI на время обхода.
         Task.detached(priority: .userInitiated) { [weak self] in
-            let entries = HistoryEntry.load(from: folder)
+            var entries = HistoryEntry.load(from: folder)
+            // Подставляем уже закэшированные длительности сразу до отрисовки карточек.
+            for i in entries.indices where entries[i].kind == .video {
+                entries[i].duration = await ThumbnailCache.shared.getDuration(entries[i].url, mtime: entries[i].modDate)
+            }
+            let loaded = entries
             await MainActor.run { [weak self] in
                 guard let self, self.reloadGeneration == generation else { return }
-                self.allEntries = entries
+                self.allEntries = loaded
                 self.applyFilter()
                 self.loadDurationsAsync(generation: generation)
             }
@@ -363,11 +388,16 @@ final class HistoryPanel: NSPanel {
     }
 
     private func applyFilter() {
+        switch filter {
+        case .all: filteredEntries = allEntries
+        case .screenshots: filteredEntries = allEntries.filter { $0.kind == .screenshot }
+        case .videos: filteredEntries = allEntries.filter { $0.kind == .video }
+        }
         // Update collection and empty state
         clampSelection()
         collectionView.reloadData()
         collectionView.collectionViewLayout?.invalidateLayout()
-        let count = filtered().count
+        let count = filteredEntries.count
         emptyLabel.isHidden = count > 0
         if count == 0 {
             emptyLabel.stringValue = emptyText()
@@ -376,7 +406,7 @@ final class HistoryPanel: NSPanel {
     }
 
     private func clampSelection() {
-        let count = filtered().count
+        let count = filteredEntries.count
         guard count > 0 else {
             selectedIndex = nil
             collectionView.deselectAll(nil)
@@ -388,16 +418,15 @@ final class HistoryPanel: NSPanel {
     }
 
     func filtered() -> [HistoryEntry] {
-        switch filter {
-        case .all: return allEntries
-        case .screenshots: return allEntries.filter { $0.kind == .screenshot }
-        case .videos: return allEntries.filter { $0.kind == .video }
-        }
+        filteredEntries
     }
 
     private func emptyText() -> String {
         switch filter {
-        case .all: return NSLocalizedString("Нет снимков или записей\nНажмите ⌃⇧4 чтобы сделать первый снимок", comment: "")
+        case .all:
+            let base = NSLocalizedString("Нет снимков или записей\nНажмите ⌃⇧4 чтобы сделать первый снимок", comment: "")
+            let hk = Settings.shared.hotkey(for: .captureArea)
+            return hk.isUsable ? base.replacingOccurrences(of: "⌃⇧4", with: hk.displayString) : base
         case .screenshots: return NSLocalizedString("Нет скриншотов", comment: "")
         case .videos: return NSLocalizedString("Нет видеозаписей", comment: "")
         }
@@ -406,28 +435,47 @@ final class HistoryPanel: NSPanel {
     // MARK: Async thumbnails + durations
 
     private func loadDurationsAsync(generation: Int) {
-        let entries = allEntries.filter { $0.kind == .video && $0.duration == nil }.prefix(100)
-        for entry in entries {
-            Task.detached(priority: .utility) { [weak self] in
-                let asset = AVURLAsset(url: entry.url)
-                let dur: Double
-                if let t = try? await asset.load(.duration) {
-                    dur = CMTimeGetSeconds(t)
-                } else {
-                    dur = 0
+        durationTask?.cancel()
+        let pending = Array(allEntries.filter { $0.kind == .video && $0.duration == nil }.prefix(100))
+        guard !pending.isEmpty else { return }
+        // Ограничиваем параллелизм (4 потока вместо 100 одновременных AVURLAsset) и обновляем
+        // бейдж прямо на видимой ячейке — без reloadItems, чтобы превью не моргали и ховер не слетал.
+        durationTask = Task.detached(priority: .utility) { [weak self] in
+            let maxConcurrent = 4
+            await withTaskGroup(of: (HistoryEntry, Double)?.self) { group in
+                var nextIdx = 0
+                func addNext() {
+                    guard nextIdx < pending.count, !Task.isCancelled else { return }
+                    let entry = pending[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        if Task.isCancelled { return nil }
+                        let asset = AVURLAsset(url: entry.url)
+                        let dur: Double
+                        if let t = try? await asset.load(.duration) {
+                            let secs = CMTimeGetSeconds(t)
+                            dur = secs.isFinite && secs > 0 ? secs : 0
+                        } else {
+                            dur = 0
+                        }
+                        await ThumbnailCache.shared.setDuration(entry.url, mtime: entry.modDate, duration: dur)
+                        return (entry, dur)
+                    }
                 }
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    guard self.reloadGeneration == generation else { return }
-                    if let idx = self.allEntries.firstIndex(of: entry) {
-                        self.allEntries[idx].duration = dur
-                        // Reload just that item if visible
-                        let filtered = self.filtered()
-                        if let fi = filtered.firstIndex(of: self.allEntries[idx]) {
+                for _ in 0..<min(maxConcurrent, pending.count) { addNext() }
+                while let result = await group.next() {
+                    if Task.isCancelled { break }
+                    addNext()
+                    guard let (entry, dur) = result else { continue }
+                    await MainActor.run { [weak self] in
+                        guard let self, self.reloadGeneration == generation else { return }
+                        if let idx = self.allEntries.firstIndex(of: entry) {
+                            self.allEntries[idx].duration = dur
+                        }
+                        if let fi = self.filteredEntries.firstIndex(of: entry) {
+                            self.filteredEntries[fi].duration = dur
                             let ip = IndexPath(item: fi, section: 0)
-                            if fi < self.collectionView.numberOfItems(inSection: 0) {
-                                self.collectionView.reloadItems(at: [ip])
-                            }
+                            (self.collectionView.item(at: ip) as? CardItem)?.updateDuration(dur)
                         }
                     }
                 }
@@ -440,9 +488,12 @@ final class HistoryPanel: NSPanel {
     func openEntry(_ entry: HistoryEntry) {
         switch entry.kind {
         case .screenshot:
-            guard let cg = ImageStore.cgImage(from: entry.url) else { return }
             orderOut(nil)
-            onOpenEditor?(cg)
+            let url = entry.url
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let cg = ImageStore.cgImage(from: url) else { return }
+                await MainActor.run { [weak self] in self?.onOpenEditor?(cg) }
+            }
         case .video:
             orderOut(nil)
             onOpenVideoEditor?(entry.url)
@@ -452,10 +503,15 @@ final class HistoryPanel: NSPanel {
     func restoreEntry(_ entry: HistoryEntry) {
         switch entry.kind {
         case .screenshot:
-            guard let cg = ImageStore.cgImage(from: entry.url) else { return }
-            ImageStore.copyToClipboard(cg)
             orderOut(nil)
-            onCopyImage?(cg)
+            let url = entry.url
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let cg = ImageStore.cgImage(from: url) else { return }
+                await MainActor.run { [weak self] in
+                    ImageStore.copyToClipboard(cg)
+                    self?.onCopyImage?(cg)
+                }
+            }
         case .video:
             ImageStore.copyFileToClipboard(entry.url)
             showToast(NSLocalizedString("Файл скопирован в буфер", comment: ""))
@@ -621,12 +677,12 @@ final class HistoryPanel: NSPanel {
         return b
     }
 
-    private func screenFor(button: NSStatusBarButton?) -> NSScreen {
+    private func screenFor(button: NSStatusBarButton?) -> NSScreen? {
         if let b = button, let win = b.window {
             let rect = win.convertToScreen(b.frame)
-            return NSScreen.screens.first { $0.frame.contains(rect.origin) } ?? NSScreen.main ?? NSScreen.screens[0]
+            return NSScreen.screens.first { $0.frame.contains(rect.origin) } ?? NSScreen.main ?? NSScreen.screens.first
         }
-        return NSScreen.main ?? NSScreen.screens[0]
+        return NSScreen.main ?? NSScreen.screens.first
     }
 }
 
@@ -677,6 +733,13 @@ final class CardItem: NSCollectionViewItem {
     private weak var panel: HistoryPanel?
     private var entry: HistoryEntry?
     private var thumbTask: Task<Void, Never>?
+    private var dragStartPoint: NSPoint?
+    private var dragStarted = false
+    private static let relativeFormatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .full
+        return f
+    }()
 
     // Hover action buttons
     private let editBtn = HoverButton(title: "", target: nil, action: nil)
@@ -699,6 +762,8 @@ final class CardItem: NSCollectionViewItem {
         thumbTask = nil
         entry = nil
         panel = nil
+        dragStartPoint = nil
+        dragStarted = false
         thumb.image = nil
         hoverOverlay.alphaValue = 0
         restoreButton.alphaValue = 0
@@ -844,18 +909,13 @@ final class CardItem: NSCollectionViewItem {
         editBtn.image = NSImage(systemSymbolName: editSym, accessibilityDescription: NSLocalizedString("Редактировать", comment: ""))?
             .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold))
 
-        stamp.stringValue = entry.relativeTimestamp
+        stamp.stringValue = Self.relativeFormatter.localizedString(for: entry.modDate, relativeTo: Date())
 
         // Duration badge
         switch entry.kind {
         case .video:
             durationBadge.isHidden = false
-            if let dur = entry.duration, dur > 0 {
-                durationBadge.configure(text: formatDuration(dur), icon: "video")
-            } else {
-                // длительность ещё грузится — показываем хотя бы иконку
-                durationBadge.configure(text: NSLocalizedString("видео", comment: ""), icon: "video")
-            }
+            updateDurationBadge(entry.duration)
         case .screenshot:
             durationBadge.isHidden = true
         }
@@ -888,6 +948,21 @@ final class CardItem: NSCollectionViewItem {
         thumbTask?.cancel()
         thumbTask = Task { [weak self] in
             await self?.loadThumb(entry: entry)
+        }
+    }
+
+    /// Точечное обновление длительности на уже отображаемой видеокарточке (без reloadItems).
+    func updateDuration(_ dur: Double) {
+        guard entry?.kind == .video else { return }
+        entry?.duration = dur
+        updateDurationBadge(dur)
+    }
+
+    private func updateDurationBadge(_ dur: Double?) {
+        if let dur, dur > 0 {
+            durationBadge.configure(text: formatDuration(dur), icon: "video")
+        } else {
+            durationBadge.configure(text: NSLocalizedString("видео", comment: ""), icon: "video")
         }
     }
 
@@ -1018,6 +1093,8 @@ final class CardItem: NSCollectionViewItem {
     // MARK: Click / drag
 
     @objc private func cardClicked(_ gr: NSClickGestureRecognizer) {
+        dragStartPoint = nil
+        dragStarted = false
         guard entry != nil else { return }
         if let ip = collectionView?.indexPath(for: self) {
             // Лёгкий выбор без reloadData() — иначе сбрасывается скролл и моргают превью.
@@ -1026,21 +1103,46 @@ final class CardItem: NSCollectionViewItem {
     }
 
     @objc private func cardDoubleClicked(_ gr: NSClickGestureRecognizer) {
+        dragStartPoint = nil
+        dragStarted = false
         guard let entry else { return }
         panel?.openEntry(entry)
     }
 
-    // Drag out
+    // Drag out (с порогом 6pt, чтобы лёгкое дрожание при клике не запускало drag-сессию)
+    override func mouseDown(with event: NSEvent) {
+        dragStartPoint = view.convert(event.locationInWindow, from: nil)
+        dragStarted = false
+        super.mouseDown(with: event)
+    }
+
     override func mouseDragged(with event: NSEvent) {
-        guard let entry else { return }
+        guard !dragStarted, let entry else { return }
+        let p = view.convert(event.locationInWindow, from: nil)
+        guard let start = dragStartPoint else {
+            dragStartPoint = p
+            return
+        }
+        if hypot(p.x - start.x, p.y - start.y) < 6 { return }
+        dragStarted = true
         let item = NSDraggingItem(pasteboardWriter: entry.url as NSURL)
         item.setDraggingFrame(thumb.frame, contents: thumb.image)
         view.beginDraggingSession(with: [item], event: event, source: self)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragStartPoint = nil
+        dragStarted = false
+        super.mouseUp(with: event)
     }
 }
 
 extension CardItem: NSDraggingSource {
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .copy }
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        dragStartPoint = nil
+        dragStarted = false
+    }
 }
 
 extension CardItem: NSGestureRecognizerDelegate {
