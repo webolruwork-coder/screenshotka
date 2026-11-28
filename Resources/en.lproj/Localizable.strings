@@ -232,3 +232,11 @@
 "ввод текста" = "typing";
 "очистку" = "clearing";
 "рисование" = "drawing";
+
+"Не удалось сохранить видеозапись" = "Couldn’t save the recording";
+
+"Запись прервана" = "Recording interrupted";
+
+"Остановить запись" = "Stop recording";
+
+"Идёт запись · %@ — остановить" = "Recording · %@ to stop";

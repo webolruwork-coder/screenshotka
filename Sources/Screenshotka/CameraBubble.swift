@@ -95,7 +95,7 @@ final class CameraBubble: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     func stop() {
         finishFirstFrameWait()
-        queue.async { [weak self] in self?.session.stopRunning() }
+        queue.async { [session] in session.stopRunning() }
         panel?.orderOut(nil)
         panel = nil
     }

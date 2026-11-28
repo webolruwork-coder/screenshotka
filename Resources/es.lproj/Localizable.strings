@@ -232,3 +232,11 @@
 "ввод текста" = "escritura";
 "очистку" = "borrado";
 "рисование" = "dibujo";
+
+"Не удалось сохранить видеозапись" = "No se pudo guardar la grabación";
+
+"Запись прервана" = "Grabación interrumpida";
+
+"Остановить запись" = "Detener grabación";
+
+"Идёт запись · %@ — остановить" = "Grabando · %@ para detener";

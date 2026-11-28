@@ -56,11 +56,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Смерть стрима записи (отключили дисплей, система забрала захват):
         // финализированный остаток уже сохранён рекордером — закрываем UI записи и сообщаем.
         recorder.onStopped = { [weak self] url in
-            guard let self, self.recorder.state == .idle, self.recorderBar != nil || self.recordTimer != nil else { return }
-            self.finishRecording(url)
+            self?.finishRecording(url)
         }
-        recorder.onError = { [weak self] message in
-            guard let self else { return }
+        recorder.onError = { message in
             let alert = NSAlert()
             alert.messageText = NSLocalizedString("Запись прервана", comment: "")
             alert.informativeText = message
@@ -77,6 +75,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             FileHandle.standardError.write(NSLocalizedString("SELFTEST: запуск проверки обновлений…\n", comment: "").data(using: .utf8)!)
             updaterController.updater.checkForUpdateInformation()
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        ImageStore.finishClipboardCopy()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -154,7 +156,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(shortcutAction(NSLocalizedString("Снять окно", comment: ""), "captureWindow", .captureWindow))
         menu.addItem(shortcutAction(NSLocalizedString("Весь экран", comment: ""), "captureFullscreen", .captureFullscreen))
         menu.addItem(action(NSLocalizedString("Прокрутка захвата", comment: ""), "captureScrolling"))
-        menu.addItem(shortcutAction(NSLocalizedString("Записать видео", comment: ""), "captureVideo", .recordVideo))
+        let videoTitle = recorder.state == .recording || recorder.state == .paused
+            ? NSLocalizedString("Остановить запись", comment: "") : NSLocalizedString("Записать видео", comment: "")
+        menu.addItem(shortcutAction(videoTitle, "captureVideo", .recordVideo))
 
         menu.addItem(.separator())
         menu.addItem(action(NSLocalizedString("Открыть папку снимков", comment: ""), "openFolder"))
@@ -243,6 +247,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Capture flow
 
+    private var canSelectCapture: Bool {
+        overlay == nil && !pendingAreaCapture && optionsBar == nil && !pendingRecording && recorder.state == .idle
+    }
+
     @objc func captureArea() {
         beginAreaCapture(.standard)
     }
@@ -269,7 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // pendingAreaCapture закрывает асинхронное окно заморозки (~300мс между нажатием
         // и появлением оверлея): без него каждое повторное нажатие запускало новый захват
         // экрана и оверлеи/кадры наслаивались — «ерунда» при быстрых нажатиях.
-        guard overlay == nil, !pendingAreaCapture else { return }
+        guard canSelectCapture else { return }
         frontmostBeforeOverlay = NSWorkspace.shared.frontmostApplication
         if Settings.shared.freezeScreen {
             pendingAreaCapture = true
@@ -299,7 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func presentAreaOverlay(frozen: [CGDirectDisplayID: CGImage], purpose: AreaCapturePurpose) {
-        guard overlay == nil else { return }
+        guard canSelectCapture else { return }
         let controller = SelectionOverlayController()
         overlay = controller
         controller.present(mode: .area, frozen: frozen) { [weak self] result in
@@ -321,7 +329,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func captureWindow() {
         guard ensureScreenCaptureAccess() else { return }
-        guard overlay == nil else { return }
+        guard canSelectCapture else { return }
         frontmostBeforeOverlay = NSWorkspace.shared.frontmostApplication
         let controller = SelectionOverlayController()
         overlay = controller
@@ -333,6 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func captureFullscreen() {
+        guard canSelectCapture else { return }
         guard ensureScreenCaptureAccess() else { return }
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
@@ -343,7 +352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Прокрутка захвата: длинный снимок прокручиваемого окна.
     @objc func captureScrolling() {
         guard ensureScreenCaptureAccess() else { return }
-        guard overlay == nil else { return }
+        guard canSelectCapture else { return }
         // Синтетический скролл требует доступ «Универсальный доступ» (Accessibility).
         if !ScrollingCapture.isTrusted() {
             let alert = NSAlert()
@@ -386,9 +395,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func beginVideoCapture(copyMode: Bool) {
         // Повторное нажатие во время записи — остановка (особенно если панель управления скрыта).
-        if recorder.state != .idle { stopRecording(); return }
+        if recorder.state == .recording || recorder.state == .paused { stopRecording(); return }
         guard ensureScreenCaptureAccess() else { return }
-        guard overlay == nil, recorderBar == nil, optionsBar == nil, !pendingRecording else { return }
+        guard canSelectCapture, recorderBar == nil, recorder.state == .idle else { return }
         videoCopyMode = copyMode
 
         // «Запоминать последнее выделение» — пропускаем выбор области.
@@ -408,7 +417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func stopRecording() {
         if let bar = recorderBar { bar.requestStop() }
-        else { Task { [weak self] in let url = await self?.recorder.stop(); await MainActor.run { [weak self] in self?.finishRecording(url) } } }
+        else { Task { await recorder.stop() } }
     }
 
     private func showRecordOptions(rect: CGRect, screen: NSScreen) {
@@ -445,7 +454,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startRecording(rect: CGRect, screen: NSScreen, opts: RecordOptions) {
-        Task { [weak self] in
+        Task { @MainActor [weak self] in
             guard let self else { return }
             // Неизменяемая копия результата запроса доступа (не var через границу MainActor — Swift 6).
             let micGranted = opts.mic ? await self.requestMicAccess() : false
@@ -464,18 +473,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try await self.recorder.start(rect: rect, screen: screen, mic: micGranted,
                                               systemAudio: opts.systemAudio, fps: Settings.shared.videoFPS,
                                               micDeviceID: opts.micDeviceID, exceptingWindowNumber: exceptingWindow)
-                await MainActor.run {
-                    self.pendingRecording = false
-                    self.showRecorderBar(rect: rect)
-                    if opts.mic && !micGranted { self.notifyMicDenied() }
-                }
+                guard self.recorder.state == .recording else { return }
+                self.pendingRecording = false
+                self.showRecorderBar(rect: rect)
+                if opts.mic && !micGranted { self.notifyMicDenied() }
             } catch {
-                await MainActor.run {
-                    self.pendingRecording = false
-                    self.cameraBubble?.stop(); self.cameraBubble = nil
-                    self.dimOverlay?.close(); self.dimOverlay = nil
-                    self.handleError(error)
-                }
+                self.finishRecording(nil)
+                self.recorder.onError?(error.localizedDescription)
             }
         }
     }
@@ -512,7 +516,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showRecorderBar(rect: CGRect) {
         updateStatusIcon(recording: true)
         // Подсказка на иконке в меню-баре — особенно полезна, когда панель управления скрыта.
-        statusItem.button?.toolTip = NSLocalizedString("Идёт запись · ⌃⇧6 — остановить", comment: "")
+        let shortcut = Settings.shared.hotkey(for: .recordVideo)
+        statusItem.button?.toolTip = shortcut.isUsable
+            ? String(format: NSLocalizedString("Идёт запись · %@ — остановить", comment: ""), shortcut.displayString)
+            : NSLocalizedString("Идёт запись", comment: "")
         if Settings.shared.displayRecordingTime { startRecordTimer() }
 
         // Затемнение экрана вокруг области записи (окно приложения исключается из захвата).
@@ -527,13 +534,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if Settings.shared.showControlsWhileRecording {
             let bar = RecorderBarController(recorder: recorder)
             recorderBar = bar
-            bar.onFinished = { [weak self] url in self?.finishRecording(url) }
+            bar.onRestarted = { [weak self] in
+                guard let self, self.recordTimer != nil else { return }
+                self.startRecordTimer()
+            }
         }
         // Если панель скрыта — остановка по ⌃⇧6 или клику по иконке в меню-баре.
     }
 
     private func finishRecording(_ url: URL?) {
         pendingRecording = false
+        recorderBar?.close()
         recorderBar = nil
         cameraBubble?.stop(); cameraBubble = nil
         dimOverlay?.close(); dimOverlay = nil
@@ -623,6 +634,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startRecordTimer() {
         recordSeconds = 0
+        statusItem.button?.title = " 0:00"
         recordTimer?.invalidate()
         recordTimer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self, self.recorder.state == .recording else { return }

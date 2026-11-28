@@ -88,18 +88,27 @@ enum ImageStore {
         return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
     }
 
+    private static var pendingImage: ClipboardImage?
+
     @discardableResult
-    static func copyToClipboard(_ cg: CGImage) -> Bool {
-        guard let data = pngData(from: cg) else { return false }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        // Объявляем оба типа и кладём данные: PNG (для редакторов) и TIFF (для совместимости).
-        pb.declareTypes([.png, .tiff], owner: nil)
-        pb.setData(data, forType: .png)
-        if let tiff = nsImage(from: cg).tiffRepresentation {
-            pb.setData(tiff, forType: .tiff)
+    static func copyToClipboard(_ cg: CGImage, to board: NSPasteboard = .general) -> Bool {
+        let image = ClipboardImage(cg)
+        let item = NSPasteboardItem()
+        guard item.setDataProvider(image, forTypes: [.png, .tiff]) else { return false }
+        board.clearContents()
+        guard board.writeObjects([item]) else { return false }
+        pendingImage = image
+        let revision = board.changeCount
+        image.prepare {
+            guard pendingImage === image else { return }
+            defer { pendingImage = nil }
+            if board.changeCount == revision { image.publish(to: board) }
         }
         return true
+    }
+
+    static func finishClipboardCopy() {
+        pendingImage?.finishBeforeExit()
     }
 
     @discardableResult
@@ -232,6 +241,46 @@ enum ImageStore {
                 }
                 try FileManager.default.copyItem(at: url, to: dest)
             } catch { NSLog("Сохранение видео не удалось: \(error)") }
+        }
+    }
+}
+
+// Both representations are advertised immediately. A paste before encoding finishes
+// waits for this image. Later copies keep ownership of their own pasteboard item.
+private final class ClipboardImage: NSObject, NSPasteboardItemDataProvider {
+    private let queue = DispatchQueue(label: "screenshotka.clipboard", qos: .userInitiated)
+    private var png: Data?
+    private var tiff: Data?
+    private var finish: (() -> Void)?
+
+    init(_ image: CGImage) {
+        super.init()
+        queue.async {
+            self.png = ImageStore.pngData(from: image)
+            self.tiff = ImageStore.nsImage(from: image).tiffRepresentation
+        }
+    }
+
+    func prepare(_ completion: @escaping () -> Void) {
+        finish = completion
+        queue.async { DispatchQueue.main.async { self.finishBeforeExit() } }
+    }
+
+    func finishBeforeExit() {
+        let completion = finish
+        finish = nil
+        completion?()
+    }
+
+    func publish(to board: NSPasteboard) {
+        let (png, tiff) = queue.sync { (self.png, self.tiff) }
+        if let png { board.setData(png, forType: .png) }
+        if let tiff { board.setData(tiff, forType: .tiff) }
+    }
+
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+        if let data = queue.sync(execute: { type == .png ? png : tiff }) {
+            item.setData(data, forType: type)
         }
     }
 }

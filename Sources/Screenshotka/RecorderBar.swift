@@ -5,7 +5,7 @@ import AVFoundation
 
 final class RecorderBarController {
     private let recorder: ScreenRecorder
-    var onFinished: ((URL?) -> Void)?
+    var onRestarted: (() -> Void)?
 
     private var panel: NSPanel!
     private var timer: Timer?
@@ -222,7 +222,7 @@ final class RecorderBarController {
 
     private func startTimer() {
         timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self, !self.paused else { return }
+            guard let self, !self.finishing, self.recorder.state == .recording else { return }
             self.seconds += 1
             self.updateTimerLabel()
         }
@@ -241,6 +241,7 @@ final class RecorderBarController {
     // MARK: - Actions
 
     private func togglePause() {
+        guard !finishing else { return }
         if paused {
             recorder.resume(); paused = false
             pauseButton.image = NSImage(systemSymbolName: "pause.fill", accessibilityDescription: NSLocalizedString("Пауза", comment: ""))?
@@ -248,7 +249,7 @@ final class RecorderBarController {
             pauseButton.toolTip = NSLocalizedString("Пауза", comment: "")
         } else {
             recorder.pause(); paused = true
-            micEnvelope = 0; showMicLevel(0)   // на паузе звук не пишется — индикатор в ноль
+            showMicLevel(0)   // на паузе звук не пишется — индикатор в ноль
             pauseButton.image = NSImage(systemSymbolName: "play.fill", accessibilityDescription: NSLocalizedString("Продолжить", comment: ""))?
                 .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .regular))
             pauseButton.toolTip = NSLocalizedString("Продолжить", comment: "")
@@ -263,11 +264,7 @@ final class RecorderBarController {
         finishing = true
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }   // Пробел больше не ловим
         timer?.invalidate()
-        Task { [weak self] in
-            guard let self else { return }
-            let url = await self.recorder.stop()
-            await MainActor.run { self.close(url: url) }
-        }
+        Task { await recorder.stop() }
     }
 
     private func deleteRecording() {
@@ -275,18 +272,19 @@ final class RecorderBarController {
         finishing = true
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
         timer?.invalidate()
-        Task { [weak self] in
-            guard let self else { return }
-            await self.recorder.cancel()
-            await MainActor.run { self.close(url: nil) }
-        }
+        Task { await recorder.cancel() }
     }
 
     private func restart() {
-        Task { [weak self] in
+        guard !finishing else { return }
+        finishing = true
+        Task { @MainActor [weak self] in
             guard let self else { return }
-            try? await self.recorder.restart()
-            await MainActor.run {
+            do {
+                try await self.recorder.restart()
+                guard self.recorder.state == .recording else { return }
+                self.finishing = false
+                self.onRestarted?()
                 self.seconds = 0
                 self.paused = false
                 self.updateTimerLabel()
@@ -294,6 +292,9 @@ final class RecorderBarController {
                 self.pauseButton.image = NSImage(systemSymbolName: "pause.fill", accessibilityDescription: NSLocalizedString("Пауза", comment: ""))?
                     .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 16, weight: .regular))
                 self.pauseButton.toolTip = NSLocalizedString("Пауза", comment: "")
+            } catch {
+                self.recorder.onStopped?(nil)
+                self.recorder.onError?(error.localizedDescription)
             }
         }
     }
@@ -316,13 +317,13 @@ final class RecorderBarController {
     }
     @objc private func openFolder() { NSWorkspace.shared.open(Settings.shared.saveFolder) }
 
-    private func close(url: URL?) {
+    func close() {
+        if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
         recorder.onMicLevel = nil
         timer?.invalidate()
         timer = nil
         panel?.orderOut(nil)
         panel = nil
-        onFinished?(url)
     }
 }
 
