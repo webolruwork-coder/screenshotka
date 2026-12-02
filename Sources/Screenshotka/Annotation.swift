@@ -48,6 +48,14 @@ final class Annotation {
         self.lineWidth = lineWidth
     }
 
+    private var textAttributes: [NSAttributedString.Key: Any] {
+        [.font: NSFont.boldSystemFont(ofSize: fontSize), .foregroundColor: color]
+    }
+
+    var textBounds: CGRect {
+        CGRect(origin: start, size: (text as NSString).size(withAttributes: textAttributes))
+    }
+
     private var normalizedRect: CGRect {
         CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
                width: abs(end.x - start.x), height: abs(end.y - start.y))
@@ -86,11 +94,7 @@ final class Annotation {
             px.draw(in: CGRect(origin: .zero, size: px.size))
             NSGraphicsContext.restoreGraphicsState()
         case .text:
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.boldSystemFont(ofSize: fontSize),
-                .foregroundColor: color,
-            ]
-            (text as NSString).draw(at: start, withAttributes: attrs)
+            (text as NSString).draw(at: start, withAttributes: textAttributes)
         }
     }
 

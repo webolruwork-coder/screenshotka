@@ -6,7 +6,7 @@ import CoreImage
 final class EditorView: NSView, NSTextFieldDelegate {
     private static let ciContext = CIContext(options: [.cacheIntermediates: false])
 
-    var tool: ToolKind = .arrow
+    var tool: ToolKind = .arrow { willSet { if newValue != tool { commitTextEditing() } } }
     var strokeColor: NSColor = Theme.accent { didSet { editingField?.textColor = strokeColor } }
     var lineWidth: CGFloat = 6
 
@@ -34,6 +34,7 @@ final class EditorView: NSView, NSTextFieldDelegate {
 
     // Инлайновый ввод текста.
     private var editingField: NSTextField?
+    private var editingAnnotation: Annotation?
     private var editingPointImage: CGPoint = .zero
 
     var onChange: (() -> Void)?
@@ -150,7 +151,7 @@ final class EditorView: NSView, NSTextFieldDelegate {
         t.concat()
 
         baseNSImage.draw(in: CGRect(origin: .zero, size: imageSize))
-        for a in annotations { a.draw(pixelated: { self.pixelatedImage }) }
+        for a in annotations where a !== editingAnnotation { a.draw(pixelated: { self.pixelatedImage }) }
         current?.draw(pixelated: { self.pixelatedImage })
 
         NSGraphicsContext.restoreGraphicsState()
@@ -212,12 +213,16 @@ final class EditorView: NSView, NSTextFieldDelegate {
     // MARK: - Text editing
 
     private func beginTextEditing(atImagePoint p: CGPoint) {
-        editingPointImage = p
-        let viewPoint = CGPoint(x: drawOrigin.x + p.x * drawScale, y: drawOrigin.y + p.y * drawScale)
-        let fontSize: CGFloat = 28
-        let field = NSTextField(frame: NSRect(x: viewPoint.x, y: viewPoint.y, width: 220, height: fontSize * drawScale + 8))
+        let existing = annotations.last { $0.kind == .text && $0.textBounds.contains(p) }
+        editingAnnotation = existing
+        editingPointImage = existing?.start ?? p
+        let viewPoint = CGPoint(x: drawOrigin.x + editingPointImage.x * drawScale, y: drawOrigin.y + editingPointImage.y * drawScale)
+        let fontSize = existing?.fontSize ?? 28
+        let width = max(220, (existing?.textBounds.width ?? 0) * drawScale + 8)
+        let field = NSTextField(frame: NSRect(x: viewPoint.x, y: viewPoint.y, width: width, height: fontSize * drawScale + 8))
         field.font = NSFont.boldSystemFont(ofSize: fontSize * drawScale)
-        field.textColor = strokeColor
+        field.stringValue = existing?.text ?? ""
+        field.textColor = existing?.color ?? strokeColor
         field.backgroundColor = NSColor(white: 0, alpha: 0.25)
         field.isBordered = false
         field.focusRingType = .none
@@ -226,20 +231,32 @@ final class EditorView: NSView, NSTextFieldDelegate {
         addSubview(field)
         window?.makeFirstResponder(field)
         editingField = field
+        needsDisplay = true
     }
 
     private func commitTextEditing() {
         guard let field = editingField else { return }
-        let str = field.stringValue
+        let str = field.currentEditor()?.string ?? field.stringValue
+        let color = field.textColor ?? strokeColor
+        let existing = editingAnnotation
+        editingAnnotation = nil
         editingField = nil
         field.removeFromSuperview()
         if window?.firstResponder !== self { window?.makeFirstResponder(self) }
-        guard !str.isEmpty else { return }
-        let a = Annotation(kind: .text, color: strokeColor, lineWidth: lineWidth)
-        a.text = str
-        a.fontSize = 28
-        a.start = editingPointImage
-        apply(annotations + [a], actionName: NSLocalizedString("ввод текста", comment: "имя действия для «Отменить …»"))
+        needsDisplay = true
+
+        var updated = annotations
+        if let existing, existing.text == str && existing.color == color { return }
+        let index = existing.flatMap { target in updated.firstIndex { $0 === target } } ?? updated.endIndex
+        if index < updated.endIndex { updated.remove(at: index) }
+        if !str.isEmpty {
+            let a = Annotation(kind: .text, color: color, lineWidth: existing?.lineWidth ?? lineWidth)
+            a.text = str
+            a.fontSize = existing?.fontSize ?? 28
+            a.start = editingPointImage
+            updated.insert(a, at: index)
+        } else if existing == nil { return }
+        apply(updated, actionName: NSLocalizedString("ввод текста", comment: "имя действия для «Отменить …»"))
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
@@ -320,6 +337,7 @@ final class EditorView: NSView, NSTextFieldDelegate {
     /// «Правка → Повторить» (⌘⇧Z, ⌘Y).
     @objc func redo(_ sender: Any?) {
         if let um = textUndoManager, um.canRedo { um.redo(); return }
+        commitTextEditing()
         history.redo()
     }
     /// «Правка → Копировать» (⌘C): в редакторе это копия готового снимка.
