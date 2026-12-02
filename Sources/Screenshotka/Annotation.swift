@@ -78,6 +78,12 @@ final class Annotation {
         case .ellipse:
             let p = NSBezierPath(ovalIn: normalizedRect); p.lineWidth = lineWidth; p.stroke()
         case .pen:
+            if points.count == 1, let point = points.first {
+                let radius = lineWidth / 2
+                NSBezierPath(ovalIn: CGRect(x: point.x - radius, y: point.y - radius,
+                                            width: lineWidth, height: lineWidth)).fill()
+                break
+            }
             guard points.count > 1 else { break }
             let p = NSBezierPath(); p.move(to: points[0])
             for pt in points.dropFirst() { p.line(to: pt) }

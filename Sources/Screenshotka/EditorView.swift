@@ -115,7 +115,6 @@ final class EditorView: NSView, NSTextFieldDelegate {
     }
 
     override func magnify(with event: NSEvent) {
-        commitTextEditing()   // см. scrollWheel
         zoom(by: 1 + event.magnification, around: convert(event.locationInWindow, from: nil))
     }
 
@@ -123,6 +122,7 @@ final class EditorView: NSView, NSTextFieldDelegate {
     func zoom(by factor: CGFloat, around viewPoint: CGPoint) {
         let newScale = max(minScale, min(maxScale, drawScale * factor))
         guard newScale != drawScale else { return }
+        commitTextEditing()
         let imgPt = toImage(viewPoint)
         drawScale = newScale
         drawOrigin = CGPoint(x: viewPoint.x - imgPt.x * drawScale,
@@ -133,6 +133,7 @@ final class EditorView: NSView, NSTextFieldDelegate {
 
     /// Сбросить к вписыванию (⌘0).
     func resetZoom() {
+        commitTextEditing()
         didInitLayout = false
         recomputeLayout()
         needsDisplay = true
@@ -163,6 +164,7 @@ final class EditorView: NSView, NSTextFieldDelegate {
         commitTextEditing()
         let p = toImage(convert(event.locationInWindow, from: nil))
 
+        guard CGRect(origin: .zero, size: imageSize).contains(p) else { return }
         if tool == .text {
             beginTextEditing(atImagePoint: p)
             return
@@ -277,10 +279,18 @@ final class EditorView: NSView, NSTextFieldDelegate {
         guard event.modifierFlags.contains(.command) else {
             return super.performKeyEquivalent(with: event)
         }
-        // Во время ввода текста — отдаём системным командам поля.
-        if editingField != nil { return super.performKeyEquivalent(with: event) }
         let code = Int(event.keyCode)
         let key = event.charactersIgnoringModifiers?.lowercased()
+        if code == kVK_ANSI_S || key == "s" {
+            onSave?()
+            return true
+        }
+        if code == kVK_Return || code == kVK_ANSI_KeypadEnter {
+            onDone?()
+            return true
+        }
+        // Копирование и отмена набора принадлежат активному текстовому полю.
+        if editingField != nil { return super.performKeyEquivalent(with: event) }
         // Проверяем физический keyCode (чтобы ⌘S / ⌘Y / ⌘Z работали и на русской раскладке).
         if code == kVK_ANSI_Z || key == "z" {
             if event.modifierFlags.contains(.shift) { redo(nil) } else { undo(nil) }
@@ -289,12 +299,7 @@ final class EditorView: NSView, NSTextFieldDelegate {
         if code == kVK_ANSI_Y || key == "y" {
             redo(nil); return true
         }
-        if code == kVK_ANSI_S || key == "s" {
-            onSave?(); return true
-        }
         switch key {
-        case "\r", "\u{3}": // ⌘Enter / ⌘Return — «Готово»
-            onDone?(); return true
         case "=", "+":      // ⌘+ — приблизить
             zoom(by: 1.25, around: CGPoint(x: bounds.midX, y: bounds.midY)); return true
         case "-", "_":      // ⌘− — отдалить

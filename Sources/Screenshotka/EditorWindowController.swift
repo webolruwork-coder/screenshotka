@@ -54,7 +54,7 @@ final class EditorWindowController: NSWindowController {
         selectWidth(Settings.shared.lastWidthIndex)
         // Хоткеи: ⌘C — копировать, ⌘S — сохранить, ⌘↩ — готово.
         // (⌘Z/⌘⇧Z и ⌘W приходят из главного меню по цепочке ответчиков.)
-        editor.onCopy = { [weak self] in self?.copy() }
+        editor.onCopy = { [weak self] in self?.copyImage() }
         editor.onSave = { [weak self] in self?.save() }
         editor.onDone = { [weak self] in self?.done() }
         editor.onChange = { [weak self] in self?.syncHistoryButtons() }
@@ -120,7 +120,7 @@ final class EditorWindowController: NSWindowController {
         redoButton = redoB
         let clearB = iconButton(symbol: "trash", tooltip: NSLocalizedString("Очистить", comment: "")) { [weak self] in self?.editor.clearAll() }
 
-        let copyB = iconButton(symbol: "doc.on.doc", tooltip: NSLocalizedString("Копировать", comment: "")) { [weak self] in self?.copy() }
+        let copyB = iconButton(symbol: "doc.on.doc", tooltip: NSLocalizedString("Копировать", comment: "")) { [weak self] in self?.copyImage() }
         let saveB = iconButton(symbol: "tray.and.arrow.down", tooltip: NSLocalizedString("Сохранить", comment: "")) { [weak self] in self?.save() }
         // «Готово» — контурная иконка в том же стиле, что copy/save (без акцентной заливки).
         let doneB = iconButton(symbol: "checkmark.circle", tooltip: NSLocalizedString("Готово", comment: "")) { [weak self] in self?.done() }
@@ -142,6 +142,15 @@ final class EditorWindowController: NSWindowController {
         rightGroups.spacing = 8
         rightGroups.alignment = .centerY
         rightGroups.translatesAutoresizingMaskIntoConstraints = false
+
+        if let window {
+            let minWidth = ceil(78 + leftGroups.fittingSize.width + 12)
+            window.contentMinSize = NSSize(width: minWidth, height: toolbarHeight + 100)
+            if let content = window.contentView {
+                window.setContentSize(NSSize(width: max(content.bounds.width, minWidth),
+                                             height: max(content.bounds.height, window.contentMinSize.height)))
+            }
+        }
 
         let actionBar = NSVisualEffectView()
         actionBar.material = .hudWindow
@@ -267,8 +276,8 @@ final class EditorWindowController: NSWindowController {
         }
     }
 
-    private func copy() {
-        ImageStore.copyToClipboard(editor.render())
+    private func copyImage() {
+        guard ImageStore.copyToClipboard(editor.render()) else { NSSound.beep(); return }
         close()   // windowWillClose → onClose
     }
     private func save() {
@@ -277,8 +286,11 @@ final class EditorWindowController: NSWindowController {
         }
     }
     private func done() {
-        if Settings.shared.copyToClipboard { ImageStore.copyToClipboard(editor.render()) }
-        close()
+        if Settings.shared.copyToClipboard {
+            copyImage()
+        } else {
+            save()
+        }
     }
 
     func present() {
