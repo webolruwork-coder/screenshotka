@@ -245,3 +245,9 @@
 "Не удалось скопировать файл" = "Couldn’t copy the file";
 "Файл изменился или удалён. История обновлена." = "File changed or deleted. History refreshed.";
 "Для записи микрофона нужна macOS 15 или новее." = "Microphone recording requires macOS 15 or later.";
+"JPEG" = "JPEG";
+"В системных настройках откройте «Конфиденциальность и безопасность», разрешите «Скриншотилке» запись экрана и перезапустите приложение." = "In System Settings, open Privacy & Security, allow Screenshotka to record the screen, then restart the app.";
+"Запись уже идёт" = "Recording is already in progress";
+"Нужен доступ к записи экрана" = "Screen Recording access required";
+"Папка:" = "Folder:";
+"Сбросить хоткей" = "Clear shortcut";

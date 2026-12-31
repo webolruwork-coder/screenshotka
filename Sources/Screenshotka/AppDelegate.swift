@@ -952,38 +952,35 @@ import Sparkle
 
     private func handleError(_ error: Error) {
         NSLog("Ошибка захвата: \(error)")
+        if !(error is ScreenCapturer.CaptureError) && !CGPreflightScreenCaptureAccess() {
+            showScreenCapturePermissionHelp()
+            return
+        }
         let alert = NSAlert()
         alert.messageText = NSLocalizedString("Не удалось сделать снимок", comment: "")
-        alert.informativeText = String(format: NSLocalizedString("Проверьте разрешение на запись экрана в Системных настройках → Конфиденциальность и безопасность → Запись экрана.\nЕсли галочка уже включена, удалите «Скриншотилку» из списка кнопкой «−», добавьте/включите её заново и перезапустите приложение.\n\n%@", comment: ""), error.localizedDescription)
-        alert.addButton(withTitle: NSLocalizedString("Открыть настройки", comment: ""))
-        alert.addButton(withTitle: NSLocalizedString("Отмена", comment: ""))
+        alert.informativeText = error.localizedDescription
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn {
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                NSWorkspace.shared.open(url)
-            }
-        }
+        alert.runModal()
     }
 
     private func ensureScreenCaptureAccess() -> Bool {
         if CGPreflightScreenCaptureAccess() { return true }
+        if CGRequestScreenCaptureAccess(), CGPreflightScreenCaptureAccess() { return true }
+        showScreenCapturePermissionHelp()
+        return false
+    }
 
-        if CGRequestScreenCaptureAccess(), CGPreflightScreenCaptureAccess() {
-            return true
-        }
-
+    private func showScreenCapturePermissionHelp() {
         let alert = NSAlert()
         alert.messageText = NSLocalizedString("Нужен доступ к записи экрана", comment: "")
-        alert.informativeText = NSLocalizedString("Откройте Системные настройки → Конфиденциальность и безопасность → Запись экрана и включите «Скриншотилку».\n\nЕсли галочка уже включена, но приложение всё равно не снимает экран, удалите «Скриншотилку» из списка кнопкой «−», добавьте/включите её заново и перезапустите приложение. Такое бывает после обновления, подписанного другим сертификатом.", comment: "")
+        alert.informativeText = NSLocalizedString("В системных настройках откройте «Конфиденциальность и безопасность», разрешите «Скриншотилке» запись экрана и перезапустите приложение.", comment: "")
         alert.addButton(withTitle: NSLocalizedString("Открыть настройки", comment: ""))
         alert.addButton(withTitle: NSLocalizedString("Отмена", comment: ""))
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn {
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                NSWorkspace.shared.open(url)
-            }
+        if alert.runModal() == .alertFirstButtonReturn,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
         }
-        return false
     }
 
     // MARK: - Menu actions

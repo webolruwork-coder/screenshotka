@@ -245,3 +245,9 @@
 "Не удалось скопировать файл" = "No se pudo copiar el archivo";
 "Файл изменился или удалён. История обновлена." = "El archivo cambió o se eliminó. Historial actualizado.";
 "Для записи микрофона нужна macOS 15 или новее." = "La grabación del micrófono requiere macOS 15 o posterior.";
+"JPEG" = "JPEG";
+"В системных настройках откройте «Конфиденциальность и безопасность», разрешите «Скриншотилке» запись экрана и перезапустите приложение." = "En Ajustes del Sistema, abre Privacidad y seguridad, permite que Screenshotka grabe la pantalla y reinicia la aplicación.";
+"Запись уже идёт" = "Ya hay una grabación en curso";
+"Нужен доступ к записи экрана" = "Se necesita acceso a la grabación de pantalla";
+"Папка:" = "Carpeta:";
+"Сбросить хоткей" = "Borrar atajo";
