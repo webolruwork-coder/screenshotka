@@ -51,6 +51,15 @@ match "версия приложения" "$(info CFBundleShortVersionString)" "
 match "номер сборки приложения" "$(info CFBundleVersion)" "$APP_BUILD"
 match "ключ Sparkle в приложении" "$(info SUPublicEDKey)" "$SPARKLE_PUBLIC_KEY"
 match "адрес обновлений" "$(info SUFeedURL)" "$SPARKLE_FEED_URL"
+# Проверяем распакованные права, включая вложенные XPC и исполняемые файлы.
+restricted="$(find "$app" \
+    \( -type d ! -perm -055 \) -o \
+    \( -type f ! -perm -044 \) -o \
+    \( -type f -perm -100 ! -perm -055 \))"
+if [ -n "$restricted" ]; then
+    echo "В архиве есть файлы, недоступные другим пользователям Mac." >&2
+    exit 1
+fi
 codesign --verify --deep --strict "$app"
 codesign --verify -R="identifier \"com.local.screenshotka\" and certificate leaf = H\"$CODE_SIGN_CERT_SHA1\"" "$app"
 echo "Проверен архив версии $APP_VERSION ($APP_BUILD)."

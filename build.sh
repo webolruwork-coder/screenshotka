@@ -134,6 +134,9 @@ for comp in \
 done
 "${SIGN[@]}" "$FWP"
 codesign --force --sign "$SIGN_HASH" --keychain "$SIGN_KC" "$APP"
+# Сборка из закрытой рабочей папки (umask 077) тоже должна запускаться
+# из /Applications у других пользователей. Ссылки фреймворка не обходим.
+chmod -R -P 'go+rX,go-w' "$APP"
 codesign --verify --deep --strict "$APP"
 codesign --verify -R="identifier \"com.local.screenshotka\" and certificate leaf = H\"$SIGN_HASH\"" "$APP"
 if [ -e "$DESTINATION" ]; then
