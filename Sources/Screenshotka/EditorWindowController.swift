@@ -44,7 +44,6 @@ final class EditorWindowController: NSWindowController {
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = false
         window.backgroundColor = NSColor(white: 0.10, alpha: 1)
-        window.center()
         super.init(window: window)
 
         buildLayout(toolbarHeight: toolbarH)
@@ -125,53 +124,30 @@ final class EditorWindowController: NSWindowController {
         // «Готово» — контурная иконка в том же стиле, что copy/save (без акцентной заливки).
         let doneB = iconButton(symbol: "checkmark.circle", tooltip: NSLocalizedString("Готово", comment: "")) { [weak self] in self?.done() }
 
-        // Верхний тулбар — только инструменты (слева, после «светофора»).
+        // Обе группы над снимком: кнопки не должны скрывать текст или ловить
+        // щелчок по правому нижнему углу холста.
         let leftGroups = NSStackView(views: [tools, separator(), well, widthsStack, separator(), undoB, redoB, clearB])
-        leftGroups.spacing = 8
-        leftGroups.alignment = .centerY
-        leftGroups.translatesAutoresizingMaskIntoConstraints = false
-        toolbar.addSubview(leftGroups)
-        NSLayoutConstraint.activate([
-            leftGroups.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 78), // место под «светофор»
-            leftGroups.trailingAnchor.constraint(lessThanOrEqualTo: toolbar.trailingAnchor, constant: -12),
-            leftGroups.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-        ])
-
-        // Действия (копировать / сохранить / готово) — плавающая плашка снизу-справа над холстом.
-        let rightGroups = NSStackView(views: [copyB, saveB, doneB])
-        rightGroups.spacing = 8
-        rightGroups.alignment = .centerY
-        rightGroups.translatesAutoresizingMaskIntoConstraints = false
-
-        if let window {
-            let minWidth = ceil(78 + leftGroups.fittingSize.width + 12)
-            window.contentMinSize = NSSize(width: minWidth, height: toolbarHeight + 100)
-            if let content = window.contentView {
-                window.setContentSize(NSSize(width: max(content.bounds.width, minWidth),
-                                             height: max(content.bounds.height, window.contentMinSize.height)))
-            }
+        let actions = NSStackView(views: [separator(), copyB, saveB, doneB])
+        for group in [leftGroups, actions] {
+            group.spacing = 8
+            group.alignment = .centerY
+            group.translatesAutoresizingMaskIntoConstraints = false
+            toolbar.addSubview(group)
+            group.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor).isActive = true
         }
-
-        let actionBar = NSVisualEffectView()
-        actionBar.material = .hudWindow
-        actionBar.blendingMode = .withinWindow
-        actionBar.state = .active
-        actionBar.wantsLayer = true
-        actionBar.layer?.cornerRadius = 12
-        actionBar.layer?.cornerCurve = .continuous
-        actionBar.layer?.masksToBounds = true
-        actionBar.layer?.borderWidth = 1
-        actionBar.layer?.borderColor = NSColor(white: 1, alpha: 0.08).cgColor
-        actionBar.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(actionBar, positioned: .above, relativeTo: editor)
-        actionBar.addSubview(rightGroups)
+        let trafficLights: CGFloat = 78
+        let gap: CGFloat = 12
+        if let window {
+            let minWidth = ceil(trafficLights + leftGroups.fittingSize.width + gap + actions.fittingSize.width + gap)
+            window.contentMinSize = NSSize(width: minWidth, height: toolbarHeight + 100)
+            window.setContentSize(NSSize(width: max(content.bounds.width, minWidth),
+                                         height: max(content.bounds.height, window.contentMinSize.height)))
+            window.center()
+        }
         NSLayoutConstraint.activate([
-            rightGroups.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor, constant: 8),
-            rightGroups.trailingAnchor.constraint(equalTo: actionBar.trailingAnchor, constant: -8),
-            rightGroups.topAnchor.constraint(equalTo: actionBar.topAnchor, constant: 6),
-            rightGroups.bottomAnchor.constraint(equalTo: actionBar.bottomAnchor, constant: -6),
-            actionBar.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
-            actionBar.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
+            leftGroups.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: trafficLights),
+            actions.leadingAnchor.constraint(greaterThanOrEqualTo: leftGroups.trailingAnchor, constant: gap),
+            actions.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -gap),
         ])
     }
 

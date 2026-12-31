@@ -48,6 +48,14 @@ window.contentView!.layoutSubtreeIfNeeded()
 let views = descendants(window.contentView!)
 let editor = views.compactMap { $0 as? EditorView }.first!
 let done = views.compactMap { $0 as? HoverButton }.first { $0.toolTip == NSLocalizedString("Готово", comment: "") }!
+// The previous floating buttons used to cover the last words of a caption.
+for control in views.compactMap({ $0 as? HoverButton }) {
+    let area = control.convert(control.bounds, to: editor)
+    expect(!editor.bounds.intersects(area), "toolbar action covers the canvas")
+}
+let corner = CGPoint(x: editor.bounds.maxX - 40, y: editor.bounds.maxY - 30)
+let hit = window.contentView!.hitTest(editor.convert(corner, to: nil))
+expect(hit === editor, "bottom right remains clickable")
 let anchor = CGPoint(x: editor.bounds.midX, y: editor.bounds.midY)
 editor.zoom(by: 2, around: anchor)
 editor.mouseDown(with: NSEvent.mouseEvent(with: .leftMouseDown, location: editor.convert(anchor, to: nil),

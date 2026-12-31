@@ -71,14 +71,12 @@ final class EditorView: NSView, NSTextFieldDelegate {
 
     private func recomputeLayout() {
         let (fitW, fitH) = fitScales()
-        minScale = min(fitW, fitH)        // не мельче, чем «всё изображение в окне»
+        minScale = min(maxScale, fitW, fitH)        // не мельче, чем «всё изображение в окне»
         guard !didInitLayout else { clampOrigin(); return }
         guard bounds.width > 50, bounds.height > 50 else { return }   // ждём реальный размер
-        // Высокий «скролл-скриншот» (аспект выше окна) — вписываем по ШИРИНЕ и листаем
-        // вертикально; обычный снимок — вписываем целиком.
-        let imgAspect = imageSize.height / imageSize.width
-        let viewAspect = bounds.height / max(1, bounds.width)
-        drawScale = (imgAspect > viewAspect) ? fitW : min(fitW, fitH)
+        // Если окно расширено ради панели инструментов, обычный снимок всё
+        // равно должен помещаться целиком. Длинные страницы читаем по ширине.
+        drawScale = imageSize.height > bounds.height ? min(maxScale, fitW) : minScale
         let dw = imageSize.width * drawScale, dh = imageSize.height * drawScale
         drawOrigin = CGPoint(x: (bounds.width - dw) / 2,
                              y: dh <= bounds.height ? (bounds.height - dh) / 2 : 0)   // длинный скриншот открываем сверху
