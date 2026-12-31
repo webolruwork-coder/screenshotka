@@ -13,7 +13,7 @@
 #
 #  Делает: подставляет твой GitHub-логин в sparkle.config (если там CHANGE_ME),
 #  создаёт репозиторий (если нет), собирает, пакует, подписывает appcast,
-#  создаёт релиз с ассетами и проверяет, что фид отдаёт 200.
+#  создаёт релиз и сверяет полученные с GitHub файлы с локальными.
 # ─────────────────────────────────────────────────────────────────────────────
 set -e
 cd "$(dirname "$0")"
@@ -68,7 +68,7 @@ TARGET=()
 origin="$(git remote get-url origin 2>/dev/null || true)"
 case "${origin%.git}" in
     "https://github.com/$REPO"|"git@github.com:$REPO"|"ssh://git@github.com/$REPO")
-        inputs=(Sources Resources Vendor/Sparkle/Sparkle.framework sparkle.config build.sh)
+        inputs=(Sources Resources Vendor/Sparkle/Sparkle.framework sparkle.config build.sh package-update.sh verify-update.sh publish-github.sh)
         if [ -n "$(git status --porcelain -- "${inputs[@]}")" ]; then
             echo "Перед публикацией сохраните изменения исходников и ресурсов в Git." >&2
             exit 1
@@ -85,15 +85,10 @@ case "${origin%.git}" in
         ;;
 esac
 
-# 4. Сборка + упаковка + appcast (ссылки на ассеты этого релиза)
-echo "→ Сборка…"; ./build.sh >/dev/null
-DIST="dist"; rm -rf "$DIST"; mkdir -p "$DIST"
+# 4. Общая сборка и проверка подписанного архива.
+./package-update.sh
+DIST=dist
 ZIP="$DIST/Screenshotka-$APP_VERSION.zip"
-ditto -c -k --keepParent "build/Скриншотилка.app" "$ZIP"
-Vendor/Sparkle/bin/generate_appcast "$DIST" \
-    --download-url-prefix "https://github.com/$REPO/releases/download/$TAG/" >/dev/null
-./verify-update.sh "$DIST"
-echo "  ✓ $ZIP + $DIST/appcast.xml"
 
 # Красивый установочный DMG (app → Applications). Делаем ПОСЛЕ appcast, чтобы он не
 # попал в фид Sparkle — обновления идут через .zip, а .dmg это для первой установки.
@@ -121,11 +116,15 @@ if [ -n "$1" ]; then
     /usr/bin/sed -i '' -E "s/^APP_BUILD=.*/APP_BUILD=\"$APP_BUILD\"/" sparkle.config
 fi
 
-# Проверяем тот самый фид, который запросят установленные копии.
-LIVE_FEED="$(mktemp)"
-trap 'rm -f "$LIVE_FEED"' EXIT
+# Проверяем и прямые файлы тега, и фид, который запросят установленные копии.
+published="$(mktemp -d)"
+trap 'rm -rf "$published"' EXIT
+gh release download "$TAG" --repo "$REPO" --dir "$published" --pattern "${ZIP##*/}" --pattern appcast.xml
+cmp "$ZIP" "$published/${ZIP##*/}"
+cmp "$DIST/appcast.xml" "$published/appcast.xml"
+LIVE_FEED="$published/latest.xml"
 for delay in 1 2 4 8; do
-    if curl --fail --silent --show-error --location "$SPARKLE_FEED_URL" -o "$LIVE_FEED" &&
+    if curl --fail --silent --show-error --location --max-time 30 "$SPARKLE_FEED_URL" -o "$LIVE_FEED" &&
        cmp -s "$DIST/appcast.xml" "$LIVE_FEED"; then
         echo "Готово. Опубликованный appcast совпадает с файлом выпуска."
         exit 0

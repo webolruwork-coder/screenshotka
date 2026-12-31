@@ -11,24 +11,36 @@ struct HistoryEntry: Equatable {
     let modDate: Date
     var duration: Double? // секунды, только для video
 
-    static func == (lhs: HistoryEntry, rhs: HistoryEntry) -> Bool { lhs.url == rhs.url }
+    private let fileID: Data?
+    private static let resourceKeys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey, .fileResourceIdentifierKey]
+
+    static func == (lhs: HistoryEntry, rhs: HistoryEntry) -> Bool {
+        lhs.url == rhs.url && lhs.fileID == rhs.fileID && lhs.modDate == rhs.modDate
+    }
+
+    private init?(file: URL) {
+        guard let kind = MediaKind(ext: file.pathExtension.lowercased()),
+              let values = try? file.resourceValues(forKeys: Self.resourceKeys),
+              values.isRegularFile == true else { return nil }
+        url = file
+        self.kind = kind
+        modDate = values.contentModificationDate ?? .distantPast
+        fileID = values.fileResourceIdentifier as? Data
+    }
+
+    /// Повторное чтение с диска: URL, полученный при обходе каталога, кэширует атрибуты.
+    var isCurrent: Bool {
+        var file = url
+        file.removeAllCachedResourceValues()
+        return HistoryEntry(file: file) == self
+    }
 
     static func load(from folder: URL = Settings.shared.saveFolder) -> [HistoryEntry] {
-        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey]
         let urls = (try? FileManager.default.contentsOfDirectory(
             at: folder,
-            includingPropertiesForKeys: Array(keys),
+            includingPropertiesForKeys: Array(resourceKeys),
             options: .skipsHiddenFiles)) ?? []
-        return urls
-            .compactMap { url -> HistoryEntry? in
-                let values = try? url.resourceValues(forKeys: keys)
-                guard values?.isRegularFile == true else { return nil }
-                let ext = url.pathExtension.lowercased()
-                guard let kind = MediaKind(ext: ext) else { return nil }
-                let date = values?.contentModificationDate ?? .distantPast
-                return HistoryEntry(url: url, kind: kind, modDate: date, duration: nil)
-            }
-            .sorted { $0.modDate > $1.modDate }
+        return urls.compactMap(HistoryEntry.init(file:)).sorted { $0.modDate > $1.modDate }
     }
 
     /// Относительное время на текущем языке: «5 минут назад» / «5 minutes ago» /
@@ -55,41 +67,40 @@ extension MediaKind {
 actor ThumbnailCache {
     static let shared = ThumbnailCache()
 
-    /// Превью + дата файла (для инвалидации, если файл перезаписали).
-    private final class Entry {
-        let image: NSImage; let mtime: Date
-        init(_ image: NSImage, _ mtime: Date) { self.image = image; self.mtime = mtime }
-    }
-    private final class DurationEntry {
-        let duration: Double; let mtime: Date
-        init(_ duration: Double, _ mtime: Date) { self.duration = duration; self.mtime = mtime }
+    private final class Cached<Value> {
+        let entry: HistoryEntry
+        let value: Value
+        init(_ entry: HistoryEntry, _ value: Value) {
+            self.entry = entry
+            self.value = value
+        }
     }
     /// NSCache: ограничиваем число превью и авто-вытесняем под давлением памяти,
     /// чтобы кэш не рос без предела на больших историях.
-    private let cache: NSCache<NSURL, Entry> = {
-        let c = NSCache<NSURL, Entry>()
+    private let cache: NSCache<NSURL, Cached<NSImage>> = {
+        let c = NSCache<NSURL, Cached<NSImage>>()
         c.countLimit = 300
         return c
     }()
-    private let durationCache: NSCache<NSURL, DurationEntry> = {
-        let c = NSCache<NSURL, DurationEntry>()
+    private let durationCache: NSCache<NSURL, Cached<Double>> = {
+        let c = NSCache<NSURL, Cached<Double>>()
         c.countLimit = 500
         return c
     }()
 
-    func get(_ url: URL, mtime: Date) -> NSImage? {
-        guard let e = cache.object(forKey: url as NSURL), e.mtime == mtime else { return nil }
-        return e.image
+    func get(_ entry: HistoryEntry) -> NSImage? {
+        guard let e = cache.object(forKey: entry.url as NSURL), e.entry == entry else { return nil }
+        return e.value
     }
-    func set(_ url: URL, mtime: Date, image: NSImage) {
-        cache.setObject(Entry(image, mtime), forKey: url as NSURL)
+    func set(_ entry: HistoryEntry, image: NSImage) {
+        cache.setObject(Cached(entry, image), forKey: entry.url as NSURL)
     }
-    func getDuration(_ url: URL, mtime: Date) -> Double? {
-        guard let e = durationCache.object(forKey: url as NSURL), e.mtime == mtime else { return nil }
-        return e.duration
+    func getDuration(_ entry: HistoryEntry) -> Double? {
+        guard let e = durationCache.object(forKey: entry.url as NSURL), e.entry == entry else { return nil }
+        return e.value
     }
-    func setDuration(_ url: URL, mtime: Date, duration: Double) {
-        durationCache.setObject(DurationEntry(duration, mtime), forKey: url as NSURL)
+    func setDuration(_ entry: HistoryEntry, duration: Double) {
+        durationCache.setObject(Cached(entry, duration), forKey: entry.url as NSURL)
     }
 }
 
@@ -113,6 +124,7 @@ final class HistoryPanel: NSPanel {
     var selectedIndex: Int? = nil
     private var toastView: ToastView?
     private var reloadGeneration = 0
+    private var loadedFolder: URL?
     private var durationTask: Task<Void, Never>?
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
@@ -213,13 +225,18 @@ final class HistoryPanel: NSPanel {
         reloadGeneration += 1
         let generation = reloadGeneration
         selectedIndex = nil
+        if loadedFolder != folder {
+            loadedFolder = folder
+            allEntries.removeAll()
+            applyFilter()
+        }
         // Перечисление папки (сотни файлов, сетевые диски) — не на главном потоке:
         // раньше каждое открытие панели фризило весь UI на время обхода.
         Task.detached(priority: .userInitiated) { [weak self] in
             var entries = HistoryEntry.load(from: folder)
             // Подставляем уже закэшированные длительности сразу до отрисовки карточек.
             for i in entries.indices where entries[i].kind == .video {
-                entries[i].duration = await ThumbnailCache.shared.getDuration(entries[i].url, mtime: entries[i].modDate)
+                entries[i].duration = await ThumbnailCache.shared.getDuration(entries[i])
             }
             let loaded = entries
             await MainActor.run { [weak self] in
@@ -388,14 +405,20 @@ final class HistoryPanel: NSPanel {
     }
 
     private func applyFilter() {
+        let selection = selectedIndex.flatMap { filteredEntries.indices.contains($0) ? filteredEntries[$0] : nil }
         switch filter {
         case .all: filteredEntries = allEntries
         case .screenshots: filteredEntries = allEntries.filter { $0.kind == .screenshot }
         case .videos: filteredEntries = allEntries.filter { $0.kind == .video }
         }
         // Update collection and empty state
-        clampSelection()
+        selectedIndex = selection.flatMap { filteredEntries.firstIndex(of: $0) }
         collectionView.reloadData()
+        if let selectedIndex {
+            collectionView.selectionIndexPaths = [IndexPath(item: selectedIndex, section: 0)]
+        } else {
+            collectionView.deselectAll(nil)
+        }
         collectionView.collectionViewLayout?.invalidateLayout()
         let count = filteredEntries.count
         emptyLabel.isHidden = count > 0
@@ -403,18 +426,6 @@ final class HistoryPanel: NSPanel {
             emptyLabel.stringValue = emptyText()
         }
         collectionView.isHidden = count == 0
-    }
-
-    private func clampSelection() {
-        let count = filteredEntries.count
-        guard count > 0 else {
-            selectedIndex = nil
-            collectionView.deselectAll(nil)
-            return
-        }
-        if let selectedIndex, selectedIndex >= count {
-            self.selectedIndex = count - 1
-        }
     }
 
     func filtered() -> [HistoryEntry] {
@@ -458,7 +469,7 @@ final class HistoryPanel: NSPanel {
                         } else {
                             dur = 0
                         }
-                        await ThumbnailCache.shared.setDuration(entry.url, mtime: entry.modDate, duration: dur)
+                        await ThumbnailCache.shared.setDuration(entry, duration: dur)
                         return (entry, dur)
                     }
                 }
@@ -485,7 +496,17 @@ final class HistoryPanel: NSPanel {
 
     // MARK: Actions on card
 
+    fileprivate func validate(_ entry: HistoryEntry) -> Bool {
+        guard entry.isCurrent else {
+            if let loadedFolder { reload(from: loadedFolder) }
+            showToast(NSLocalizedString("Файл изменился или удалён. История обновлена.", comment: ""))
+            return false
+        }
+        return true
+    }
+
     func openEntry(_ entry: HistoryEntry) {
+        guard validate(entry) else { return }
         switch entry.kind {
         case .screenshot:
             orderOut(nil)
@@ -501,6 +522,7 @@ final class HistoryPanel: NSPanel {
     }
 
     func restoreEntry(_ entry: HistoryEntry) {
+        guard validate(entry) else { return }
         switch entry.kind {
         case .screenshot:
             orderOut(nil)
@@ -527,6 +549,7 @@ final class HistoryPanel: NSPanel {
     }
 
     func deleteEntry(_ entry: HistoryEntry) {
+        guard validate(entry) else { return }
         let name = entry.url.lastPathComponent
         do {
             try FileManager.default.trashItem(at: entry.url, resultingItemURL: nil)
@@ -565,6 +588,7 @@ final class HistoryPanel: NSPanel {
         alert.alertStyle = .warning
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         allEntries.removeAll { entry in
+            guard entry.isCurrent else { return false }
             do {
                 try FileManager.default.trashItem(at: entry.url, resultingItemURL: nil)
                 return true
@@ -573,7 +597,10 @@ final class HistoryPanel: NSPanel {
                 return false
             }
         }
-        if !allEntries.isEmpty { NSSound.beep() }
+        if !allEntries.isEmpty {
+            NSSound.beep()
+            if let loadedFolder { reload(from: loadedFolder) }
+        }
         applyFilter()
     }
 
@@ -996,12 +1023,11 @@ final class CardItem: NSCollectionViewItem {
     }
 
     private func loadThumb(entry: HistoryEntry) async {
-        let mtime = entry.modDate
-        if let cached = await ThumbnailCache.shared.get(entry.url, mtime: mtime) {
+        if let cached = await ThumbnailCache.shared.get(entry) {
             if Task.isCancelled { return }
             await MainActor.run { [weak self] in
                 // Ячейку могли переиспользовать под другой элемент — не подменяем чужое превью.
-                guard self?.entry?.url == entry.url else { return }
+                guard self?.entry == entry else { return }
                 self?.thumb.image = cached
             }
             return
@@ -1013,14 +1039,12 @@ final class CardItem: NSCollectionViewItem {
                 Self.makeThumbnail(url: entry.url)
             }.value
         case .video:
-            image = await Task.detached(priority: .utility) {
-                Self.makeVideoThumbnail(url: entry.url)
-            }.value
+            image = await Self.makeVideoThumbnail(url: entry.url)
         }
         guard let img = image, !Task.isCancelled else { return }
-        await ThumbnailCache.shared.set(entry.url, mtime: mtime, image: img)
+        await ThumbnailCache.shared.set(entry, image: img)
         await MainActor.run { [weak self] in
-            guard self?.entry?.url == entry.url else { return }
+            guard self?.entry == entry else { return }
             self?.thumb.image = img
         }
     }
@@ -1037,19 +1061,18 @@ final class CardItem: NSCollectionViewItem {
         return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
 
-    nonisolated private static func makeVideoThumbnail(url: URL) -> NSImage? {
+    nonisolated private static func makeVideoThumbnail(url: URL) async -> NSImage? {
         let asset = AVURLAsset(url: url)
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.maximumSize = CGSize(width: 400, height: 300)
         let time = CMTime(seconds: 0.5, preferredTimescale: 600)
 
-        // Use the non-deprecated sync API — runs on a background thread (detached task), so it's fine
-        if let cg = try? gen.copyCGImage(at: time, actualTime: nil) {
+        if let cg = try? await gen.image(at: time).image {
             return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         }
         // Fallback: try at 0
-        if let cg = try? gen.copyCGImage(at: .zero, actualTime: nil) {
+        if !Task.isCancelled, let cg = try? await gen.image(at: .zero).image {
             return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         }
         return nil
@@ -1130,6 +1153,7 @@ final class CardItem: NSCollectionViewItem {
             return
         }
         if hypot(p.x - start.x, p.y - start.y) < 6 { return }
+        guard panel?.validate(entry) == true else { return }
         dragStarted = true
         let item = NSDraggingItem(pasteboardWriter: entry.url as NSURL)
         item.setDraggingFrame(thumb.frame, contents: thumb.image)

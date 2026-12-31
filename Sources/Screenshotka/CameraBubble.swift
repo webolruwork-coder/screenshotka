@@ -29,7 +29,8 @@ final class CameraBubble: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
         session.commitConfiguration()
 
-        let size: CGFloat = 150
+        let frame = Self.initialFrame(in: rect)
+        let size = frame.width
         let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: size, height: size),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.isFloatingPanel = true
@@ -55,10 +56,16 @@ final class CameraBubble: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         p.contentView = view
 
         // Левый-нижний угол области (внутри, чтобы попасть в кадр).
-        let margin: CGFloat = 16
-        p.setFrameOrigin(NSPoint(x: rect.minX + margin, y: rect.minY + margin))
+        p.setFrameOrigin(frame.origin)
         p.orderFrontRegardless()
         self.panel = p
+    }
+
+    static func initialFrame(in rect: CGRect) -> CGRect {
+        let side = min(rect.width, rect.height)
+        let margin = min(16, floor(side / 10))
+        let size = min(150, side - 2 * margin)
+        return CGRect(x: rect.minX + margin, y: rect.minY + margin, width: size, height: size)
     }
 
     func start() async {
@@ -69,7 +76,7 @@ final class CameraBubble: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
             queue.async { [weak self] in self?.session.startRunning() }
             DispatchQueue.main.async { [weak self] in self?.applyMirrorPreview() }
-            queue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 self?.finishFirstFrameWait()
             }
         }

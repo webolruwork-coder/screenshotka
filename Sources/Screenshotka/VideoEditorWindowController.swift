@@ -15,7 +15,7 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
     private var videoFPS: Double = Double(Settings.shared.videoFPS)
 
     private var assetLoaded = false
-    private var isExporting = false
+    private(set) var isExporting = false
     private var finished = false
     private var exportedURL: URL?
     private var exportSession: AVAssetExportSession?
@@ -503,8 +503,13 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
 
         // Ничего не меняли → не создаём дубликат файла: просто копируем исходник в буфер и закрываем.
         if !hasEdits {
+            guard ImageStore.copyFileToClipboard(sourceURL) else {
+                isExporting = false
+                sizeLabel.stringValue = NSLocalizedString("Не удалось скопировать файл", comment: "")
+                NSSound.beep()
+                return
+            }
             exportedURL = sourceURL
-            ImageStore.copyFileToClipboard(sourceURL)
             convertButton?.isEnabled = false
             sizeLabel.stringValue = NSLocalizedString("Скопировано ✓", comment: "")
             sizeLabel.textColor = Theme.accent
@@ -553,9 +558,11 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
                 self.isExporting = false
                 defer { try? FileManager.default.removeItem(at: out) }
                 guard !self.finished else { return }
-                if ok, let saved = Self.finishExport(out, in: folder, name: name) {
+                if ok, let saved = try? ImageStore.finishFile(out, name: name, ext: "mp4") {
                     self.exportedURL = saved
-                    ImageStore.copyFileToClipboard(saved)
+                    if !ImageStore.copyFileToClipboard(saved) {
+                        NSWorkspace.shared.activateFileViewerSelecting([saved])
+                    }
                     self.finishProgressUI(success: true)   // «Готово ✓» → короткая пауза → закрытие
                 } else {
                     self.finishProgressUI(success: false)
@@ -611,24 +618,21 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    static func finishExport(_ staged: URL, in folder: URL, name: String) -> URL? {
-        for _ in 0..<1000 {
-            let url = ImageStore.uniqueURL(in: folder, name: name, ext: "mp4")
-            do {
-                try FileManager.default.moveItem(at: staged, to: url)
-                return url
-            } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {
-                continue
-            } catch { return nil }
-        }
-        return nil
-    }
-
     private static func stamp() -> String {
         let f = DateFormatter(); f.dateFormat = NSLocalizedString("yyyy-MM-dd 'в' HH.mm.ss", comment: ""); return f.string(from: Date())
     }
 
     // MARK: - Export engine
+
+    /// Используем время видеодорожки. Звуковая дорожка иногда начинается позже
+    /// или длиннее видео, а выделение может заканчиваться между кадрами.
+    private static func editRange(_ range: CMTimeRange, for track: AVAssetTrack) async -> CMTimeRange? {
+        guard range.start.isNumeric, range.duration.isNumeric, range.duration > .zero,
+              let available = try? await track.load(.timeRange) else { return nil }
+        let clipped = range.intersection(available)
+        guard clipped.isValid, clipped.duration > .zero else { return nil }
+        return clipped
+    }
 
     /// Быстрый экспорт БЕЗ перекодирования (passthrough): только обрезка диапазона и/или
     /// удаление звука. Копирует исходные видео/аудио-потоки → в разы быстрее полного
@@ -637,32 +641,23 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
                                   mute: Bool,
                                   onSession: ((AVAssetExportSession) -> Void)? = nil,
                                   onProgress: ((Double) -> Void)? = nil) async -> Bool {
-        guard let vTrack = try? await asset.loadTracks(withMediaType: .video).first else { return false }
-        let assetDuration = (try? await asset.load(.duration)) ?? range.duration
+        guard let vTrack = try? await asset.loadTracks(withMediaType: .video).first,
+              let r = await editRange(range, for: vTrack) else { return false }
 
-        // Кламп диапазона к длительности (иначе insert/ export может зависнуть/упасть).
-        let durSec = CMTimeGetSeconds(assetDuration)
-        let startS = max(0, min(CMTimeGetSeconds(range.start), durSec))
-        let endS = max(startS, min(CMTimeGetSeconds(range.end), durSec))
-        guard endS > startS else { return false }
-        // Кламп в CMTime: квантование секунд в timescale 600 может дать end чуть БОЛЬШЕ
-        // точной длительности дорожки — insertTimeRange такого не прощает.
-        let startT = min(CMTime(seconds: startS, preferredTimescale: 600), assetDuration)
-        let endT = min(CMTime(seconds: endS, preferredTimescale: 600), assetDuration)
-        let r = CMTimeRange(start: startT, end: endT)
-
-        // Композиция: видеодорожка + все аудиодорожки (если не mute) за диапазон.
         let comp = AVMutableComposition()
         guard let cv = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { return false }
-        do { try cv.insertTimeRange(r, of: vTrack, at: .zero) } catch { return false }
-        cv.preferredTransform = (try? await vTrack.load(.preferredTransform)) ?? .identity
-        if !mute, let aTracks = try? await asset.loadTracks(withMediaType: .audio) {
-            for aTrack in aTracks {
-                if let ca = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-                    try? ca.insertTimeRange(r, of: aTrack, at: .zero)
+        do {
+            try cv.insertTimeRange(r, of: vTrack, at: .zero)
+            cv.preferredTransform = try await vTrack.load(.preferredTransform)
+            if !mute {
+                for audio in try await asset.loadTracks(withMediaType: .audio) {
+                    let overlap = r.intersection(try await audio.load(.timeRange))
+                    guard overlap.isValid, overlap.duration > .zero else { continue }
+                    guard let output = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { return false }
+                    try output.insertTimeRange(overlap, of: audio, at: overlap.start - r.start)
                 }
             }
-        }
+        } catch { return false }
 
         guard !FileManager.default.fileExists(atPath: outURL.path) else { return false }
         guard let session = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) else { return false }
@@ -692,24 +687,35 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
                             frameRate: Double = 60,
                             onSession: ((AVAssetExportSession) -> Void)? = nil,
                             onProgress: ((Double) -> Void)? = nil) async -> Bool {
-        // HEVC-пресет: H.265 даёт тот же визуальный результат при ~40–50% меньшем размере.
-        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
-              let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHEVCHighestQuality) else { return false }
-        guard !FileManager.default.fileExists(atPath: outURL.path) else { return false }
-        let assetDuration = (try? await asset.load(.duration)) ?? range.duration
-        let natural = (try? await track.load(.naturalSize)) ?? renderSize
-        let pref = (try? await track.load(.preferredTransform)) ?? .identity
+        guard !FileManager.default.fileExists(atPath: outURL.path),
+              let track = try? await asset.loadTracks(withMediaType: .video).first,
+              let selection = await editRange(range, for: track),
+              let natural = try? await track.load(.naturalSize),
+              let pref = try? await track.load(.preferredTransform),
+              frameRate.isFinite, frameRate > 0,
+              let w = Int32(exactly: renderSize.width.rounded()), w > 0,
+              let h = Int32(exactly: renderSize.height.rounded()), h > 0 else { return false }
+        let size = CGSize(width: Int(max(16, w - w % 2)), height: Int(max(16, h - h % 2)))
 
-        // Кламп диапазона к длительности ассета (иначе export() зависает при end >= duration).
-        let durSec = CMTimeGetSeconds(assetDuration)
-        let startS = max(0, min(CMTimeGetSeconds(range.start), durSec))
-        let endS = max(startS, min(CMTimeGetSeconds(range.end), durSec))
-        guard endS > startS else { return false }
-
-        // Кламп размера к чётным значениям >= 16.
-        var w = Int(renderSize.width.rounded()), h = Int(renderSize.height.rounded())
-        w = max(16, w - w % 2); h = max(16, h - h % 2)
-        let size = CGSize(width: w, height: h)
+        // Для «Без звука» исключаем дорожки из файла, как и при простой обрезке.
+        let input: AVAsset
+        let video: AVAssetTrack
+        let exportRange: CMTimeRange
+        if mute {
+            let composition = AVMutableComposition()
+            guard let onlyVideo = composition.addMutableTrack(withMediaType: .video,
+                                                              preferredTrackID: kCMPersistentTrackID_Invalid) else { return false }
+            do { try onlyVideo.insertTimeRange(selection, of: track, at: .zero) }
+            catch { return false }
+            input = composition
+            video = onlyVideo
+            exportRange = CMTimeRange(start: .zero, duration: selection.duration)
+        } else {
+            input = asset
+            video = track
+            exportRange = selection
+        }
+        guard let session = AVAssetExportSession(asset: input, presetName: AVAssetExportPresetHEVCHighestQuality) else { return false }
 
         // Размер источника с учётом поворота (preferredTransform).
         let displayRect = CGRect(origin: .zero, size: natural).applying(pref)
@@ -718,21 +724,11 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
         let normalize = CGAffineTransform(translationX: -displayRect.minX, y: -displayRect.minY)
         let finalTransform = pref.concatenating(normalize).concatenating(CGAffineTransform(scaleX: sx, y: sy))
 
-        session.videoComposition = makeVideoComposition(track: track, duration: assetDuration,
+        session.videoComposition = makeVideoComposition(track: video, duration: exportRange.end,
                                                         renderSize: size, transform: finalTransform,
                                                         frameRate: frameRate)
-        session.timeRange = CMTimeRange(start: min(CMTime(seconds: startS, preferredTimescale: 600), assetDuration),
-                                        end: min(CMTime(seconds: endS, preferredTimescale: 600), assetDuration))
-        if fileLengthLimit > 200_000 { session.fileLengthLimit = fileLengthLimit }   // игнорируем слишком малый лимит
-        if mute {
-            let mix = AVMutableAudioMix()
-            var params: [AVMutableAudioMixInputParameters] = []
-            if let atracks = try? await asset.loadTracks(withMediaType: .audio) {
-                for t in atracks { let p = AVMutableAudioMixInputParameters(track: t); p.setVolume(0, at: .zero); params.append(p) }
-            }
-            mix.inputParameters = params
-            session.audioMix = mix
-        }
+        session.timeRange = exportRange
+        if fileLengthLimit > 200_000 { session.fileLengthLimit = fileLengthLimit }
 
         onSession?(session)
 
@@ -766,7 +762,7 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
     private static func makeVideoComposition(track: AVAssetTrack, duration: CMTime,
                                              renderSize: CGSize, transform: CGAffineTransform,
                                              frameRate: Double = 60) -> AVVideoComposition {
-        let ts = Int32(max(1, frameRate.rounded()))
+        let frameDuration = CMTime(seconds: 1 / max(1, frameRate), preferredTimescale: 60_000)
         if #available(macOS 26.0, *) {
             var layerCfg = AVVideoCompositionLayerInstruction.Configuration(assetTrack: track)
             layerCfg.setTransform(transform, at: .zero)
@@ -779,11 +775,11 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
 
             var cfg = AVVideoComposition.Configuration()
             cfg.renderSize = renderSize
-            cfg.frameDuration = CMTime(value: 1, timescale: ts)
+            cfg.frameDuration = frameDuration
             cfg.instructions = [inst]
             return AVVideoComposition(configuration: cfg)
         } else {
-            return legacyVideoComposition(track: track, duration: duration, renderSize: renderSize, transform: transform, frameRate: frameRate)
+            return legacyVideoComposition(track: track, duration: duration, renderSize: renderSize, transform: transform, frameDuration: frameDuration)
         }
     }
 
@@ -791,10 +787,10 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
     @available(macOS, deprecated: 26.0)
     private static func legacyVideoComposition(track: AVAssetTrack, duration: CMTime,
                                                renderSize: CGSize, transform: CGAffineTransform,
-                                               frameRate: Double = 60) -> AVVideoComposition {
+                                               frameDuration: CMTime) -> AVVideoComposition {
         let comp = AVMutableVideoComposition()
         comp.renderSize = renderSize
-        comp.frameDuration = CMTime(value: 1, timescale: Int32(max(1, frameRate.rounded())))
+        comp.frameDuration = frameDuration
         let inst = AVMutableVideoCompositionInstruction()
         inst.timeRange = CMTimeRange(start: .zero, duration: duration)
         let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
@@ -821,6 +817,7 @@ final class TrimTimelineView: NSView {
     private var imageGenerator: AVAssetImageGenerator?
     private enum Drag { case none, left, right, scrub }
     private var drag: Drag = .none
+    private var lastMouseX: CGFloat = 0
 
     /// Обновление позиции просмотра из наблюдателя времени плеера.
     func setPlayhead(_ time: CMTime) {
@@ -893,8 +890,10 @@ final class TrimTimelineView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard bounds.width > 0 else { return }
         onBeginInteraction?()   // пауза: при выборе диапазона видео не играет
         let p = convert(event.locationInWindow, from: nil)
+        lastMouseX = p.x
         let leftDistance = abs(p.x - x(startFrac))
         let rightDistance = abs(p.x - x(endFrac))
         if leftDistance < 16 && leftDistance <= rightDistance {
@@ -910,8 +909,10 @@ final class TrimTimelineView: NSView {
         }
     }
     override func mouseDragged(with event: NSEvent) {
-        guard drag != .none else { return }
+        guard drag != .none, bounds.width > 0 else { return }
         let p = convert(event.locationInWindow, from: nil)
+        guard p.x != lastMouseX else { return }
+        lastMouseX = p.x
         if drag == .scrub { scrub(to: p); return }
         let frac = min(max((p.x - bounds.minX) / bounds.width, 0), 1)
         // Плейхед следует за перетаскиваемой ручкой → плеер показывает её кадр (in/out).
@@ -922,7 +923,10 @@ final class TrimTimelineView: NSView {
         onChange?()
         onScrub?(time(at: playheadFrac))           // перемотка плеера на кадр ручки (на паузе)
     }
-    override func mouseUp(with event: NSEvent) { drag = .none }
+    override func mouseUp(with event: NSEvent) {
+        mouseDragged(with: event)
+        drag = .none
+    }
 
     private func scrub(to p: NSPoint) {
         let frac = min(max((p.x - bounds.minX) / bounds.width, 0), 1)

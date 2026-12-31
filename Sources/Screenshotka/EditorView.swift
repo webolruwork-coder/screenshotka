@@ -100,12 +100,31 @@ final class EditorView: NSView, NSTextFieldDelegate {
     override func layout() {
         super.layout()
         recomputeLayout()
-        editingField?.setFrameOrigin(textFieldOrigin)
+        updateTextFrame()
     }
 
-    private var textFieldOrigin: CGPoint {
-        CGPoint(x: drawOrigin.x + editingPointImage.x * drawScale,
-                y: drawOrigin.y + editingPointImage.y * drawScale)
+    private func captionOrigin(for size: CGSize) -> CGPoint {
+        // У правой и нижней границ сдвигаем только настолько, чтобы надпись вошла в снимок.
+        CGPoint(x: min(editingPointImage.x, max(0, imageSize.width - size.width)),
+                y: min(editingPointImage.y, max(0, imageSize.height - size.height)))
+    }
+
+    private func updateTextFrame() {
+        guard let field = editingField, let font = field.font else { return }
+        let text = field.currentEditor()?.string ?? field.stringValue
+        let label = text.isEmpty ? (field.placeholderString ?? "") : text
+        let unscaled = NSFont.boldSystemFont(ofSize: editingAnnotation?.fontSize ?? 28)
+        let size = (label as NSString).size(withAttributes: [.font: unscaled])
+        let origin = captionOrigin(for: size)
+        let visibleSize = (label as NSString).size(withAttributes: [.font: font])
+        let width = min(bounds.width, max(28, ceil(visibleSize.width) + 10))
+        let height = min(bounds.height, ceil(visibleSize.height) + 4)
+        let x = drawOrigin.x + origin.x * drawScale
+        let y = drawOrigin.y + origin.y * drawScale
+        let frame = CGRect(x: max(0, min(x, bounds.width - width)),
+                           y: max(0, min(y, bounds.height - height)),
+                           width: width, height: height)
+        if field.frame != frame { field.frame = frame }
     }
 
     private func toImage(_ p: CGPoint) -> CGPoint {
@@ -235,8 +254,8 @@ final class EditorView: NSView, NSTextFieldDelegate {
         editingAnnotation = existing
         editingPointImage = existing?.start ?? p
         let fontSize = existing?.fontSize ?? 28
-        let width = max(220, (existing?.textBounds.width ?? 0) * drawScale + 8)
-        let field = NSTextField(frame: NSRect(origin: textFieldOrigin, size: NSSize(width: width, height: fontSize * drawScale + 8)))
+        let field = NSTextField(frame: .zero)
+        field.usesSingleLineMode = true
         field.font = NSFont.boldSystemFont(ofSize: fontSize * drawScale)
         field.stringValue = existing?.text ?? ""
         field.textColor = existing?.color ?? strokeColor
@@ -245,9 +264,10 @@ final class EditorView: NSView, NSTextFieldDelegate {
         field.focusRingType = .none
         field.placeholderString = NSLocalizedString("Текст…", comment: "")
         field.delegate = self
+        editingField = field
+        updateTextFrame()
         addSubview(field)
         window?.makeFirstResponder(field)
-        editingField = field
         needsDisplay = true
         onChange?()
     }
@@ -267,7 +287,7 @@ final class EditorView: NSView, NSTextFieldDelegate {
             let a = Annotation(kind: .text, color: color, lineWidth: existing?.lineWidth ?? lineWidth)
             a.text = str
             a.fontSize = existing?.fontSize ?? 28
-            a.start = editingPointImage
+            a.start = captionOrigin(for: a.textBounds.size)
             updated.insert(a, at: index)
         } else if existing == nil { return }
         apply(updated, actionName: NSLocalizedString("ввод текста", comment: "имя действия для «Отменить …»"))
@@ -282,7 +302,10 @@ final class EditorView: NSView, NSTextFieldDelegate {
         onChange?()
     }
 
-    func controlTextDidChange(_ notification: Notification) { onChange?() }
+    func controlTextDidChange(_ notification: Notification) {
+        updateTextFrame()
+        onChange?()
+    }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         if selector == #selector(NSResponder.cancelOperation(_:)), let field = editingField {

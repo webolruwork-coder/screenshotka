@@ -92,7 +92,10 @@ final class Settings {
         set { d.set(newValue, forKey: "showCursorInVideo") }
     }
     var videoFPS: Int {
-        get { d.object(forKey: "videoFPS") != nil ? d.integer(forKey: "videoFPS") : 30 }
+        get {
+            let fps = d.integer(forKey: "videoFPS")
+            return [24, 30, 60].contains(fps) ? fps : 30
+        }
         set { d.set(newValue, forKey: "videoFPS") }
     }
     /// uniqueID выбранного микрофона (nil — системный по умолчанию).

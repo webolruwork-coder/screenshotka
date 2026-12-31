@@ -70,7 +70,7 @@ enum ImageStore {
         case .none, .noneSkipFirst, .noneSkipLast: return cg
         default: break
         }
-        let cs = cg.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        let cs = cg.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpaceCreateDeviceRGB()
         let info = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         guard let ctx = CGContext(data: nil, width: cg.width, height: cg.height,
                                   bitsPerComponent: 8, bytesPerRow: 0, space: cs,
@@ -85,9 +85,24 @@ enum ImageStore {
     /// Декодирование изображения в нативном пиксельном разрешении (потокобезопасно,
     /// без привязки к AppKit/NSImage — можно вызывать из фоновой задачи).
     static func cgImage(from url: URL) -> CGImage? {
-        if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-           let cg = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) {
-            return cg
+        if let src = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            // История применяет EXIF при создании миниатюры. Для редактора и буфера
+            // используем тот же поворот и отражение в исходном разрешении.
+            if let properties = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+               let orientation = properties[kCGImagePropertyOrientation] as? Int, (2...8).contains(orientation),
+               let width = properties[kCGImagePropertyPixelWidth] as? Int,
+               let height = properties[kCGImagePropertyPixelHeight] as? Int {
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: max(width, height),
+                    kCGImageSourceShouldCacheImmediately: true,
+                ]
+                return CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary)
+            }
+            if let cg = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) {
+                return cg
+            }
         }
         guard let image = NSImage(contentsOf: url) else { return nil }
         var rect = NSRect(origin: .zero, size: image.size)
@@ -118,8 +133,9 @@ enum ImageStore {
     }
 
     @discardableResult
-    static func copyFileToClipboard(_ url: URL) -> Bool {
-        let pb = NSPasteboard.general
+    static func copyFileToClipboard(_ url: URL, to pb: NSPasteboard = .general) -> Bool {
+        guard url.isFileURL, FileManager.default.isReadableFile(atPath: url.path),
+              (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return false }
         pb.clearContents()
         return pb.writeObjects([url as NSURL])
     }
@@ -137,35 +153,41 @@ enum ImageStore {
         nameStem() + ".\(ext)"
     }
 
-    /// Уникальный путь: добавляет « (2)», « (3)» … если файл уже существует.
-    /// Иначе два снимка за одну секунду молча перезаписывали бы друг друга.
-    static func uniqueURL(in folder: URL, name: String, ext: String) -> URL {
-        var url = folder.appendingPathComponent("\(name).\(ext)")
-        var i = 2
-        while FileManager.default.fileExists(atPath: url.path) {
-            url = folder.appendingPathComponent("\(name) (\(i)).\(ext)")
-            i += 1
+    /// Файлы в процессе записи скрыты от истории. Итоговое имя занимаем только
+    /// после записи, чтобы два окна не могли выбрать один и тот же путь заранее.
+    static func finishFile(_ staged: URL, name: String, ext: String) throws -> URL {
+        let folder = staged.deletingLastPathComponent()
+        for index in 1...1000 {
+            let stem = index == 1 ? name : "\(name) (\(index))"
+            let destination = folder.appendingPathComponent(stem + "." + ext)
+            if renamex_np(staged.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return destination }
+            let code = errno
+            if code == EEXIST { continue }
+            // Сетевые и съёмные тома могут не поддерживать renamex_np.
+            if code == ENOTSUP || code == EINVAL {
+                do {
+                    try FileManager.default.moveItem(at: staged, to: destination)
+                    return destination
+                } catch CocoaError.fileWriteFileExists { continue }
+            }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
         }
-        return url
+        throw CocoaError(.fileWriteFileExists)
     }
 
-    /// Атомарно-уникальная запись: .withoutOverwriting + повтор с новым суффиксом.
-    /// Простой uniqueURL+write — TOCTOU: два параллельных сохранения (Task.detached)
-    /// могли вычислить одно имя и молча перезаписать друг друга.
     static func writeUniquely(_ data: Data, in folder: URL, name: String, ext: String) -> URL? {
-        for i in 1...1000 {
-            let url = folder.appendingPathComponent(i == 1 ? "\(name).\(ext)" : "\(name) (\(i)).\(ext)")
-            do {
-                try data.write(to: url, options: [.withoutOverwriting])
-                return url
-            } catch let e as NSError where e.domain == NSCocoaErrorDomain && e.code == NSFileWriteFileExistsError {
-                continue   // имя занято — пробуем следующий суффикс
-            } catch {
-                NSLog("Не удалось сохранить: \(error)")
-                return nil
+        let staged = folder.appendingPathComponent(".screenshotka-\(UUID().uuidString).tmp")
+        do {
+            try data.write(to: staged, options: .withoutOverwriting)
+            do { return try finishFile(staged, name: name, ext: ext) }
+            catch {
+                try? FileManager.default.removeItem(at: staged)
+                throw error
             }
+        } catch {
+            NSLog("Не удалось сохранить: \(error)")
+            return nil
         }
-        return nil
     }
 
     /// Временный PNG для drag-and-drop из превью в другие приложения.
@@ -185,12 +207,13 @@ enum ImageStore {
 
     private static func pruneDragFolder(_ folder: URL) {
         let cutoff = Date(timeIntervalSinceNow: -24 * 60 * 60)
-        let urls = (try? FileManager.default.contentsOfDirectory(at: folder,
-                                                                 includingPropertiesForKeys: [.contentModificationDateKey],
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey]
+        let urls = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys),
                                                                  options: [.skipsHiddenFiles])) ?? []
-        for url in urls {
-            let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-            if date < cutoff { try? FileManager.default.removeItem(at: url) }
+        for url in urls where url.pathExtension == "png" {
+            guard let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true,
+                  let date = values.contentModificationDate, date < cutoff else { continue }
+            try? FileManager.default.removeItem(at: url)
         }
     }
 
@@ -216,7 +239,10 @@ enum ImageStore {
         let handler: (NSApplication.ModalResponse) -> Void = { resp in
             guard resp == .OK, let url = panel.url else { completion?(false); return }
             do { try data.write(to: url, options: .atomic); completion?(true) }
-            catch { NSLog("Сохранение не удалось: \(error)"); completion?(false) }
+            catch {
+                NSApp.presentError(error)
+                completion?(false)
+            }
         }
         if let window {
             panel.beginSheetModal(for: window, completionHandler: handler)
@@ -226,16 +252,17 @@ enum ImageStore {
     }
 
     /// Диалог «Сохранить видео как…» — копирует записанный файл в выбранное место.
-    static func saveVideoWithDialog(_ url: URL) {
+    static func saveVideoWithDialog(_ url: URL, completion: @escaping () -> Void) {
         let panel = NSSavePanel()
         if let mov = UTType(filenameExtension: url.pathExtension) { panel.allowedContentTypes = [mov] }
         panel.nameFieldStringValue = url.lastPathComponent
         panel.directoryURL = Settings.shared.saveFolder
         panel.begin { resp in
+            defer { completion() }
             guard resp == .OK, let dest = panel.url else { return }
             do {
                 try copyVideo(from: url, to: dest)
-            } catch { NSLog("Сохранение видео не удалось: \(error)") }
+            } catch { NSApp.presentError(error) }
         }
     }
     /// Копируем рядом с выбранным файлом: rename заменяет его только после полной записи.

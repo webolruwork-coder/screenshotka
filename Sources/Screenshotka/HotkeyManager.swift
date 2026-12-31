@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 
 /// Регистрирует глобальные горячие клавиши через Carbon.
 final class HotkeyManager {
+    private static let signature = OSType(0x53534b59) // SSKY
     private struct Registered { var ref: EventHotKeyRef? }
 
     private var handlers: [UInt32: () -> Void] = [:]
@@ -17,14 +18,15 @@ final class HotkeyManager {
             guard let eventRef, let userData else { return OSStatus(eventNotHandledErr) }
             let mgr = Unmanaged<HotkeyManager>.fromOpaque(userData).takeUnretainedValue()
             var hkID = EventHotKeyID()
-            GetEventParameter(eventRef, EventParamName(kEventParamDirectObject),
-                              EventParamType(typeEventHotKeyID), nil,
-                              MemoryLayout<EventHotKeyID>.size, nil, &hkID)
-            if let handler = mgr.handlers[hkID.id] {
-                DispatchQueue.main.async(execute: handler)
-                return noErr
-            }
-            return OSStatus(eventNotHandledErr)
+            let status = GetEventParameter(eventRef, EventParamName(kEventParamDirectObject),
+                                           EventParamType(typeEventHotKeyID), nil,
+                                           MemoryLayout<EventHotKeyID>.size, nil, &hkID)
+            guard status == noErr, hkID.signature == HotkeyManager.signature,
+                  mgr.handlers[hkID.id] != nil else { return OSStatus(eventNotHandledErr) }
+            // Между отправкой и обработкой сочетание могло быть отключено.
+            let id = hkID.id
+            DispatchQueue.main.async { [weak mgr] in mgr?.handlers[id]?() }
+            return noErr
         }
         InstallEventHandler(GetApplicationEventTarget(), callback, 1, &spec,
                             Unmanaged.passUnretained(self).toOpaque(), &eventHandler)
@@ -33,12 +35,13 @@ final class HotkeyManager {
     /// keyCode — виртуальный код (kVK_*), modifiers — карбоновые флаги (cmdKey и т.п.).
     @discardableResult
     func register(keyCode: Int, modifiers: Int, handler: @escaping () -> Void) -> Bool {
-        guard let code = UInt32(exactly: keyCode), let flags = UInt32(exactly: modifiers) else { return false }
+        guard eventHandler != nil, HotkeyShortcut(keyCode: keyCode, modifiers: modifiers).isUsable else { return false }
+        let code = UInt32(keyCode), flags = UInt32(modifiers)
         let id = counter
         counter += 1
         handlers[id] = handler
         var ref: EventHotKeyRef?
-        let hotKeyID = EventHotKeyID(signature: OSType(0x53534b59), id: id) // 'SSKY'
+        let hotKeyID = EventHotKeyID(signature: Self.signature, id: id)
         let status = RegisterEventHotKey(code, flags, hotKeyID,
                                          GetApplicationEventTarget(), 0, &ref)
         if status == noErr {

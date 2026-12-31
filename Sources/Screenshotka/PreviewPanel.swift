@@ -6,7 +6,8 @@ import AppKit
 final class PreviewPanel: NSPanel {
     var onAnnotate: (() -> Void)?
     var onCopy: (() -> Bool)?
-    var onSave: (() -> Void)?
+    var onSave: ((@escaping () -> Void) -> Void)?
+    private var savePanelOpen = false
     var onClose: (() -> Void)?
 
     private let image: CGImage
@@ -166,7 +167,7 @@ final class PreviewPanel: NSPanel {
         let editSymbol = (videoDuration != nil) ? "scissors" : "square.and.pencil"
         let edit = circleButton(editSymbol, NSLocalizedString("Редактировать", comment: "")) { [weak self] in self?.onAnnotate?() }
         edit.setFrameOrigin(NSPoint(x: m, y: m))                          // низ-лево
-        let save = circleButton("square.and.arrow.down", NSLocalizedString("Сохранить", comment: "")) { [weak self] in self?.onSave?() }
+        let save = circleButton("square.and.arrow.down", NSLocalizedString("Сохранить", comment: "")) { [weak self] in self?.saveTapped() }
         save.setFrameOrigin(NSPoint(x: W - m - s, y: m))                  // низ-право
         [close, pin, edit, save].forEach { controls.addSubview($0) }
 
@@ -251,7 +252,7 @@ final class PreviewPanel: NSPanel {
     }
 
     private func durationText(_ seconds: Double) -> String {
-        let s = Int(seconds.rounded())
+        guard let s = Int(exactly: seconds.rounded()), s >= 0 else { return "–" }
         return s >= 60 ? String(format: "%d:%02d", s / 60, s % 60) : "\(s)s"
     }
 
@@ -442,8 +443,20 @@ final class PreviewPanel: NSPanel {
 
     // MARK: - Dismiss
 
+    private func saveTapped() {
+        guard !savePanelOpen, let onSave else { return }
+        savePanelOpen = true
+        copyDismissWork?.cancel()
+        dismissTimer?.invalidate()
+        onSave { [weak self] in
+            guard let self else { return }
+            self.savePanelOpen = false
+            if !self.hovering && self.isVisible { self.scheduleDismiss() }
+        }
+    }
+
     private func scheduleDismiss() {
-        guard !pinned else { return }
+        guard !pinned, !savePanelOpen else { return }
         dismissTimer?.invalidate()
         let t = Timer(timeInterval: 6.0, repeats: false) { [weak self] _ in
             self?.onClose?()

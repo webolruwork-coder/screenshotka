@@ -12,6 +12,7 @@ final class RecorderBarController {
     private var seconds = 0
     private var paused = false
     private var keyMonitor: Any?
+    private var changingCursor = false
     private var finishing = false   // защита от двойного стоп/удаления (Пробел дважды, Пробел+клик)
 
     private var stopButton: NSButton!
@@ -312,8 +313,21 @@ final class RecorderBarController {
         }
     }
     @objc private func toggleCursor(_ s: NSMenuItem) {
-        Settings.shared.showCursorInVideo.toggle()
-        s.state = Settings.shared.showCursorInVideo ? .on : .off
+        guard !changingCursor, !finishing else { return }
+        changingCursor = true
+        let visible = !Settings.shared.showCursorInVideo
+        Task { @MainActor in
+            defer { changingCursor = false }
+            do {
+                try await recorder.setCursorVisible(visible)
+                Settings.shared.showCursorInVideo = visible
+                s.state = visible ? .on : .off
+            } catch is CancellationError {
+                return
+            } catch {
+                NSSound.beep()
+            }
+        }
     }
     @objc private func openFolder() { NSWorkspace.shared.open(Settings.shared.saveFolder) }
 
@@ -404,7 +418,14 @@ final class RecordOptionsBar: NSObject {
             self.refresh(self.sysButton, on: self.sys, on0: "speaker.wave.2.fill", off0: "speaker.slash.fill")
             self.refreshRecordTitle()
         }
-        refreshMic()
+        if #available(macOS 15.0, *) {
+            refreshMic()
+        } else {
+            mic = false
+            micButton.isEnabled = false
+            setImage(micButton, "mic.slash", on: false)
+            micButton.toolTip = NSLocalizedString("Для записи микрофона нужна macOS 15 или новее.", comment: "")
+        }
         refreshCamera()
 
         let record = HoverButton(title: "", target: nil, action: nil)
@@ -620,11 +641,11 @@ final class RecordOptionsBar: NSObject {
         off.target = self; off.tag = 0; off.state = mic ? .off : .on
         off.image = menuIcon("mic.slash", selected: !mic)
         menu.addItem(off); menu.addItem(.separator())
-        let def = AVCaptureDevice.default(for: .audio)
+        let active = selectedMicDevice()
         for d in micDevices() {
             let it = NSMenuItem(title: d.localizedName, action: #selector(micPick(_:)), keyEquivalent: "")
             it.target = self; it.tag = 1; it.representedObject = d
-            let selected = mic && (micDeviceID == d.uniqueID || (micDeviceID == nil && d == def))
+            let selected = mic && active?.uniqueID == d.uniqueID
             it.state = selected ? .on : .off
             it.image = menuIcon(Self.audioSymbol(for: d.localizedName), selected: selected)
             menu.addItem(it)
@@ -650,12 +671,12 @@ final class RecordOptionsBar: NSObject {
             let none = NSMenuItem(title: NSLocalizedString("Камеры не найдены", comment: ""), action: nil, keyEquivalent: ""); none.isEnabled = false
             menu.addItem(none)
         }
-        let defCam = AVCaptureDevice.default(for: .video)
+        let active = selectedCameraDevice()
         for d in cams {
             let it = NSMenuItem(title: d.localizedName, action: #selector(camPick(_:)), keyEquivalent: "")
             it.target = self; it.tag = 1; it.representedObject = d
             // Камера по умолчанию (ID не задан) тоже помечается выбранной — как у микрофона.
-            let selected = camera && (cameraDeviceID == d.uniqueID || (cameraDeviceID == nil && d == defCam))
+            let selected = camera && active?.uniqueID == d.uniqueID
             it.state = selected ? .on : .off
             it.image = menuIcon(Self.cameraSymbol(for: d.localizedName), selected: selected)
             menu.addItem(it)

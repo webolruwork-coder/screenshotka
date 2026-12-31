@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 APP_NAME="Скриншотилка"
 EXEC_NAME="Screenshotka"
 BUILD_DIR="build"
-APP="$BUILD_DIR/$APP_NAME.app"
+DESTINATION="$BUILD_DIR/$APP_NAME.app"
 SDK="$(xcrun --show-sdk-path)"
 
 # Конфигурация авто-обновлений (версия, публичный ключ, URL фида).
@@ -45,8 +45,11 @@ if [ -n "${CODE_SIGN_CERT_SHA1:-}" ] && [ "$SIGN_HASH" != "$CODE_SIGN_CERT_SHA1"
     exit 1
 fi
 
-echo "→ Очистка"
-rm -rf "$APP"
+# Оставляем работающую копию на месте до завершения компиляции и проверки подписи.
+mkdir -p "$BUILD_DIR"
+stage="$(mktemp -d "$BUILD_DIR/.build.XXXXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+APP="$stage/$APP_NAME.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "→ Компиляция (SDK: $SDK)"
@@ -131,5 +134,15 @@ for comp in \
 done
 "${SIGN[@]}" "$FWP"
 codesign --force --sign "$SIGN_HASH" --keychain "$SIGN_KC" "$APP"
-echo "✓ Готово: $APP"
-echo "  Разрешения «Запись экрана», «Камера» и «Микрофон» сохраняются между сборками."
+codesign --verify --deep --strict "$APP"
+codesign --verify -R="identifier \"com.local.screenshotka\" and certificate leaf = H\"$SIGN_HASH\"" "$APP"
+if [ -e "$DESTINATION" ]; then
+    swift -e '
+        import Foundation
+        let paths = CommandLine.arguments.dropFirst().map { URL(fileURLWithPath: $0) }
+        _ = try FileManager.default.replaceItemAt(paths[0], withItemAt: paths[1], options: .usingNewMetadataOnly)
+    ' "$DESTINATION" "$APP"
+else
+    mv "$APP" "$DESTINATION"
+fi
+echo "✓ Готово: $DESTINATION"

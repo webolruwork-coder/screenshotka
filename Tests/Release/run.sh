@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-cp release.sh publish-github.sh sparkle.config make-dmg.sh "$work/"
+cp release.sh publish-github.sh package-update.sh verify-update.sh sparkle.config make-dmg.sh "$work/"
 cd "$work"
 mkdir bin
 export PATH="$work/bin:$PATH"
@@ -20,6 +20,7 @@ esac
 MOCK
 cat > build.sh <<'MOCK'
 #!/bin/bash
+touch build-started
 echo "test build failed before packaging" >&2
 exit 9
 MOCK
@@ -28,13 +29,27 @@ cp sparkle.config original
 touch published
 if ./publish-github.sh 1.0; then exit 1; fi
 cmp original sparkle.config
+test ! -e build-started
 rm published
 for script in release.sh publish-github.sh; do
     if "./$script" 1.0; then exit 1; fi
     cmp original sparkle.config
+    test -e build-started
+    rm build-started
 done
 test ! -e unexpected-gh-calls
 mkdir -p build/Скриншотилка.app dist
+# A failed appcast generation must not remove the last good artifacts.
+echo retained > dist/appcast.xml
+cp dist/appcast.xml previous
+mkdir -p Vendor/Sparkle/bin
+printf '#!/bin/bash\nexit 0\n' > build.sh
+printf '#!/bin/bash\ntouch attempted-feed\nexit 9\n' > Vendor/Sparkle/bin/generate_appcast
+chmod +x Vendor/Sparkle/bin/generate_appcast
+if ./release.sh 1.0; then exit 1; fi
+test -e attempted-feed
+cmp original sparkle.config
+cmp previous dist/appcast.xml
 cat > bin/create-dmg <<'MOCK'
 #!/bin/bash
 touch "${@: -2:1}"

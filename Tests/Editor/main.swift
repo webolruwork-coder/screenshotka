@@ -138,6 +138,41 @@ if active.superview === view {
     view.redo(nil)
     check(active.currentEditor()?.string == "Правка", "redo letters in active caption")
 }
+// Use real hit testing. Calling mouseDown directly hides a field intercepting
+// a neighbouring caption behind its unused width.
+view.clearAll()
+view.strokeColor = .red
+replaceText(clickText(150, 10), with: "Справа")
+_ = view.render()
+replaceText(clickText(30, 10), with: "Я")
+_ = view.render()
+_ = clickText(36, 24)
+let neighbor = mouse(.leftMouseDown, 174, 24)
+let target = view.hitTest(neighbor.locationInWindow)
+check(target === view, "other caption is clickable beside active short label")
+if target === view {
+    target?.mouseDown(with: neighbor)
+    let reopened = view.subviews.compactMap { $0 as? NSTextField }.first
+    check(reopened?.stringValue == "Справа", "direct switch from one caption to another")
+}
+view.clearAll()
+let edge = clickText(CGFloat(width - 1), CGFloat(height - 1))
+replaceText(edge, with: caption)
+check(view.bounds.contains(edge.frame), "active text field stays inside bottom right corner")
+let edgePixels = pixels(view.render()!)
+let ink = stride(from: 0, to: edgePixels.count, by: 4).filter { i in
+    edgePixels[i] == 255 && edgePixels[i+1] == 0 && edgePixels[i+2] == 0
+}
+check(ink.count > 200, "caption at the bottom right is included in the exported image")
+if let i = ink.first {
+    let edgeLabel = clickText(CGFloat(i / 4 % width), CGFloat(i / 4 / width))
+    check(edgeLabel.stringValue == caption, "caption at the edge reopens at its rendered coordinates")
+    replaceText(edgeLabel, with: "")
+    check(view.render() === base, "empty caption removes only that annotation")
+    view.undo(nil)
+    check(pixels(view.render()!) == edgePixels, "undo recovers the removed caption")
+}
+view.clearAll()
 // Exercise filter unavailability without disabling Core Image on the machine.
 let blur = Annotation(kind: .blur, color: .white, lineWidth: 6)
 blur.start = from

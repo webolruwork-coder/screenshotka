@@ -31,11 +31,13 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var exceptingWindowNumber: Int?
 
     private var stream: SCStream?
+    private var configuration: SCStreamConfiguration?
     private var writer: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
     private var audioInput: AVAssetWriterInput?
     private var micInput: AVAssetWriterInput?
-    private(set) var url: URL?
+    private var url: URL?
+    private var recordingName = ""
 
     private var sessionStarted = false
     private var timeOffset = CMTime.zero
@@ -132,7 +134,10 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         if systemAudio { try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue) }
         if mic, #available(macOS 15.0, *) { try s.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue) }
-        queue.sync { self.stream = s }
+        queue.sync {
+            self.stream = s
+            self.configuration = config
+        }
         try await s.startCapture()
         do {
             try queue.sync {
@@ -143,6 +148,21 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
             try? await s.stopCapture()
             throw error
         }
+    }
+
+    @MainActor func setCursorVisible(_ visible: Bool) async throws {
+        guard let stream, let configuration, state == .recording || state == .paused else {
+            throw CancellationError()
+        }
+        let previous = configuration.showsCursor
+        configuration.showsCursor = visible
+        do {
+            try await stream.updateConfiguration(configuration)
+        } catch {
+            configuration.showsCursor = previous
+            throw error
+        }
+        guard self.stream === stream else { throw CancellationError() }
     }
 
     func pause() {
@@ -189,7 +209,15 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
                 audioInput?.markAsFinished()
                 micInput?.markAsFinished()
                 await writer.finishWriting()
-                if writer.status == .completed { result = url }
+                if writer.status == .completed, let url {
+                    do {
+                        result = try ImageStore.finishFile(url, name: recordingName, ext: "mp4")
+                    } catch let moveError {
+                        // Файл уже целый. Передаём его редактору даже при ошибке переименования.
+                        result = url
+                        error = moveError
+                    }
+                }
             }
         }
         if result == nil {
@@ -225,9 +253,10 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func setupWriter(pxW: Int, pxH: Int, fps: Int, mic: Bool, systemAudio: Bool) throws {
         let name = String(format: NSLocalizedString("Запись %@.mp4", comment: ""), Self.timestamp())
-        let outURL = ImageStore.uniqueURL(in: Settings.shared.saveFolder,
-                                          name: (name as NSString).deletingPathExtension, ext: "mp4")
+        recordingName = (name as NSString).deletingPathExtension
+        let outURL = Settings.shared.saveFolder.appendingPathComponent(".screenshotka-\(UUID().uuidString).mp4")
         let w = try AVAssetWriter(outputURL: outURL, fileType: .mp4)
+        url = outURL
 
         // Осознанный битрейт для экранного контента (много статики → хорошо сжимается).
         // HEVC + B-кадры + редкие опорные кадры дают визуально-без-потерь картинку,
@@ -277,7 +306,6 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
         writer = w
         guard w.startWriting() else { throw w.error ?? Self.fileError }
-        url = outURL
     }
 
     private func resetTimingState() {
@@ -295,6 +323,7 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         lastFrame = nil
         url = nil
         stream = nil
+        configuration = nil
         writer = nil
         videoInput = nil
         audioInput = nil

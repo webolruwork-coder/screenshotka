@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 
 var failures = 0
 func check(_ condition: Bool, _ name: String) {
@@ -54,6 +55,36 @@ let manager = HotkeyManager()
 check(!manager.register(keyCode: -1, modifiers: 512, handler: {}), "invalid persisted hotkey code")
 check(!manager.register(keyCode: 20, modifiers: Int.max, handler: {}), "invalid persisted modifiers")
 
+check(!HotkeyShortcut(keyCode: -1, modifiers: Int(cmdKey)).isUsable, "invalid shortcut also hidden in menu")
+check(!HotkeyShortcut(keyCode: kVK_F19, modifiers: 0).isUsable, "disabled shortcut stays unregistered")
+// Dispatch only to this test application's Carbon target. No system key presses.
+func dispatchShortcut(signature: UInt32) {
+    var event: EventRef?
+    let created = CreateEvent(nil, OSType(kEventClassKeyboard), UInt32(kEventHotKeyPressed), 0, 0, &event)
+    precondition(created == noErr)
+    defer { ReleaseEvent(event) }
+    var key = EventHotKeyID(signature: signature, id: 1)
+    precondition(SetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                    MemoryLayout<EventHotKeyID>.size, &key) == noErr)
+    _ = SendEventToEventTarget(event, GetApplicationEventTarget())
+}
+let mods = Int(cmdKey | optionKey | shiftKey | controlKey)
+var fired = 0
+if manager.register(keyCode: kVK_F19, modifiers: mods, handler: { fired += 1 }) {
+    dispatchShortcut(signature: 0x46414b45)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    check(fired == 0, "foreign Carbon event ignored")
+    dispatchShortcut(signature: 0x53534b59)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    check(fired == 1, "registered Carbon event delivered once")
+    dispatchShortcut(signature: 0x53534b59)
+    manager.unregisterAll()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    check(fired == 1, "queued event cancelled on unregister")
+} else {
+    print("SKIP dedicated Carbon test shortcut unavailable")
+}
+
 // Независимый синтетический документ с уникальным отпечатком каждой строки.
 let width = 64, height = 120
 var seed: UInt64 = 171
@@ -99,6 +130,28 @@ let expectedFooter = GrayBuf(frame(0, height + 90, footer: 17))
 check(joinedFooter.h == expectedFooter.h && zip(joinedFooter.px, expectedFooter.px).allSatisfy { abs(Int($0) - Int($1)) <= 2 },
       "stationary footer appears once, after the last source row")
 
+// A browser's fixed header and footer can leave less overlap than a whole
+// matching band. Its scrollbar also changes independently from the page.
+func browserFrame(_ top: Int, _ count: Int) -> CGImage {
+    var rows = Array(data[(top * width)..<((top + count) * width)])
+    for y in 0..<count {
+        if y < 22 || y >= count - 15 {
+            rows.replaceSubrange((y * width)..<((y + 1) * width), with: repeatElement(240, count: width))
+        }
+        rows[y * width + width - 2] = UInt8((top + y) % 256)
+    }
+    return frame(0, count, pixels: rows)
+}
+let pages = [0, 72, 144, 145].map { browserFrame($0, height) }
+let longPage = GrayBuf(join(pages))
+let fullPage = GrayBuf(browserFrame(0, height + 145))
+check(longPage.h == fullPage.h && longPage.px.indices.allSatisfy {
+    $0 % width >= width - 2 || abs(Int(longPage.px[$0]) - Int(fullPage.px[$0])) <= 2
+}, "browser header, footer and moving scrollbar with one-pixel tail")
+let fineLine = data.enumerated().map { index, value in index % width == 19 ? 215 + value % 10 : 240 }
+check(GrayBuf(frame(0, height, pixels: fineLine)).match(to: GrayBuf(frame(5, height, pixels: fineLine))).shift == 5,
+      "one-pixel-wide content on an odd column")
+
 let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
 defer { try? FileManager.default.removeItem(at: folder) }
@@ -112,6 +165,32 @@ let entries = HistoryEntry.load(from: folder)
 check(entries.map(\.url.lastPathComponent) == ["new.PNG", "old.mov"], "history sorts supported regular files")
 check(entries.map(\.kind) == [.screenshot, .video], "history image/video classification")
 
+// A new file may occupy the same history path, even with the same timestamp.
+let replacement = folder.appendingPathComponent("replacement.tmp")
+try Data("new image".utf8).write(to: replacement)
+let firstEntry = entries[0]
+try FileManager.default.setAttributes([.modificationDate: firstEntry.modDate], ofItemAtPath: replacement.path)
+try FileManager.default.removeItem(at: firstEntry.url)
+try FileManager.default.moveItem(at: replacement, to: firstEntry.url)
+let newEntry = HistoryEntry.load(from: folder).first { $0.url == firstEntry.url }!
+check(newEntry != firstEntry, "a replacement at the same path is a distinct history item")
+let panel = HistoryPanel()
+panel.reload(from: folder)
+let endTime = Date(timeIntervalSinceNow: 3)
+while panel.filtered().isEmpty && Date() < endTime {
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+}
+check(panel.filtered().count == 2, "asynchronous history load")
+check(!firstEntry.isCurrent && newEntry.isCurrent, "stale history entry cannot act on replacement")
+let otherFolder = folder.appendingPathComponent("folder.png")
+panel.reload(from: otherFolder)
+check(panel.filtered().isEmpty, "old folder hidden before asynchronous reload")
+panel.reload(from: folder)
+while panel.filtered().isEmpty && Date() < endTime {
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+}
+check(panel.filtered().count == 2, "most recent folder wins concurrent reloads")
+panel.orderOut(nil)
 let preview = PreviewPanel(image: first, initiallyPinned: true, dragURL: folder.appendingPathComponent("new.PNG"))
 func buttons(_ view: NSView) -> [HoverButton] {
     view.subviews.compactMap { $0 as? HoverButton } + view.subviews.flatMap(buttons)
@@ -126,4 +205,18 @@ check(copyButton.accessibilityLabel() == NSLocalizedString("Скопирован
 RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.9))
 check(copyButton.isEnabled && copyButton.title == NSLocalizedString("Копировать", comment: ""), "pinned preview supports a second copy")
 preview.orderOut(nil)
+// A desktop save dialog can be open longer than the six-second preview timer.
+let saving = PreviewPanel(image: first, dragURL: folder.appendingPathComponent("new.PNG"))
+let save = buttons(saving.contentView!).first { $0.toolTip == NSLocalizedString("Сохранить", comment: "") }!
+var saveCompletions = [() -> Void]()
+var dismissed = false
+saving.onSave = { saveCompletions.append($0) }
+saving.onClose = { dismissed = true }
+save.performClick(nil)
+save.performClick(nil)
+check(saveCompletions.count == 1, "one save dialog per preview")
+RunLoop.main.run(until: Date(timeIntervalSinceNow: 6.15))
+check(!dismissed, "preview stays available through slow save or cancellation")
+saveCompletions.first?()
+saving.orderOut(nil)
 if failures > 0 { throw NSError(domain: "CaptureTests", code: failures) }

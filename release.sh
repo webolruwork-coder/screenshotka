@@ -17,7 +17,6 @@ set -e
 cd "$(dirname "$0")"
 source ./sparkle.config
 
-GEN="Vendor/Sparkle/bin/generate_appcast"
 DIST="dist"
 
 # 1. Версия и номер сборки
@@ -33,24 +32,10 @@ if [ "$SPARKLE_GITHUB_OWNER" = "CHANGE_ME" ]; then
     echo "    ссылки на скачивание будут с заглушкой 'CHANGE_ME'. Поправь и перезапусти."
 fi
 
-# 2. Сборка
-echo "→ Сборка приложения…"
-./build.sh >/dev/null
-echo "  ✓ собрано"
-
-# 3. Архив (ditto сохраняет симлинки внутри Sparkle.framework — обычный zip их ломает)
-rm -rf "$DIST"; mkdir -p "$DIST"
+# Обновляем конфигурацию только после проверки подписи, архива и appcast.
+./package-update.sh
 ZIP="$DIST/Screenshotka-$NEW_VERSION.zip"
-ditto -c -k --keepParent "build/Скриншотилка.app" "$ZIP"
-echo "→ Архив: $ZIP ($(du -h "$ZIP" | cut -f1))"
-
-# 4. appcast.xml с EdDSA-подписью. Ссылки на скачивание указывают на ассеты
-#    GitHub-релиза с тегом v$NEW_VERSION.
 TAG="v$NEW_VERSION"
-PREFIX="https://github.com/$SPARKLE_GITHUB_OWNER/$SPARKLE_GITHUB_REPO/releases/download/$TAG/"
-echo "→ Генерация appcast.xml…"
-"$GEN" "$DIST" --download-url-prefix "$PREFIX"
-./verify-update.sh "$DIST"
 /usr/bin/sed -i '' -E "s/^APP_VERSION=.*/APP_VERSION=\"$NEW_VERSION\"/" sparkle.config
 /usr/bin/sed -i '' -E "s/^APP_BUILD=.*/APP_BUILD=\"$NEW_BUILD\"/" sparkle.config
 echo "  ✓ $DIST/appcast.xml"

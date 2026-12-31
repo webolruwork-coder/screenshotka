@@ -702,7 +702,7 @@ private final class ShortcutRecorderButton: NSButton {
 
     private static let reservedSingleCmdKeys: Set<Int> = [
         kVK_ANSI_Q, kVK_ANSI_W, kVK_ANSI_H, kVK_ANSI_M,
-        kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_X, kVK_ANSI_Z, kVK_ANSI_A,
+        kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_X, kVK_ANSI_Z, kVK_ANSI_A, kVK_ANSI_S, kVK_ANSI_Y,
         kVK_ANSI_Comma, kVK_Tab,
     ]
 
@@ -852,7 +852,10 @@ private final class ShortcutRecorderButton: NSButton {
         let text = success ? "✓  \(shortcut.displayString)" : shortcut.displayString
         setDisplayTitle(text, color: success ? .systemGreen : .labelColor, font: .monospacedSystemFont(ofSize: 13, weight: .medium))
         if success {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in self?.updateTitle() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+                guard let self, !self.recording else { return }
+                self.updateTitle()
+            }
         }
     }
 

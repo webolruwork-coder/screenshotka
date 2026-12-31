@@ -18,26 +18,25 @@ enum ScrollingCapture {
     }
 
     /// Снять прокручиваемое окно целиком.
-    static func capture(windowID: CGWindowID, cocoaFrame: CGRect) async throws -> CGImage {
+    static func capture(windowID: CGWindowID, cocoaFrame: CGRect, scale: CGFloat) async throws -> CGImage {
         // Курсор в центр окна — туда уйдут события скролла.
         let center = CGPoint(x: cocoaFrame.midX, y: cocoaFrame.midY)
         warpCursor(toCocoa: center)
         try await Task.sleep(nanoseconds: 150_000_000)
 
-        var frames: [CGImage] = [try await ScreenCapturer.capture(windowID: windowID, includeShadow: false)]
+        var frames: [CGImage] = [try await ScreenCapturer.capture(windowID: windowID, scale: scale, includeShadow: false)]
         var previous = GrayBuf(frames[0])
         var matches: [ScrollMatch] = []
         let H = frames[0].height
-        // Шаг прокрутки в точках — ~72% высоты окна (перекрытие ~28% для надёжной склейки;
-        // с запасом меньше maxS детектора сдвига).
-        let scrollPoints = max(60, Int(cocoaFrame.height * 0.72))
+        // Оставляем запас для неподвижных панелей браузера и подвала страницы.
+        let scrollPoints = max(6, Int(cocoaFrame.height * 0.60))
         let maxFrames = 60
         var dryRounds = 0
 
         for _ in 0..<maxFrames {
             postScrollDown(points: scrollPoints, atCocoa: center)
             try await Task.sleep(nanoseconds: 230_000_000)
-            let img = try await ScreenCapturer.capture(windowID: windowID, includeShadow: false)
+            let img = try await ScreenCapturer.capture(windowID: windowID, scale: scale, includeShadow: false)
             guard img.width == frames[0].width, img.height == H else { break }
             let g = GrayBuf(img)
             let match = previous.match(to: g)
@@ -131,48 +130,73 @@ struct GrayBuf {
         self.w = sw; self.h = sh; self.px = buf
     }
 
-    /// Вертикальный сдвиг s (в пикселях), на который контент уехал вверх от self (раннего
-    /// кадра) к o (следующему, прокрученному вниз). Берём НИЖНЮЮ полосу self (она ниже
-    /// любых фиксированных шапок) и ищем её в o — это ловит и крупные сдвиги, и не путается
-    /// с фикс-шапками сверху.
-    func match(to o: GrayBuf) -> ScrollMatch {
-        guard w == o.w, h == o.h else { return .stationary }
+    /// Сопоставляем перекрывающиеся части документа. Неподвижные панели и
+    /// узкие края окна со скроллбаром не должны определять сдвиг страницы.
+    func match(to next: GrayBuf) -> ScrollMatch {
+        guard w == next.w, h == next.h else { return .stationary }
+        let margin = w / 32
+        let columns = margin..<(w - margin)
+        func unchanged(_ y: Int) -> Bool {
+            let row = (y * w + columns.lowerBound)..<(y * w + columns.upperBound)
+            return px[row].elementsEqual(next.px[row])
+        }
         var end = h
-        while end > 0 {
-            let row = ((end - 1) * w)..<(end * w)
-            if !px[row].elementsEqual(o.px[row]) { break }
-            end -= 1
-        }
-        let band = min(120, end / 7)
-        let aTop = end - band
-        guard band > 0, aTop >= 1 else { return .stationary }
-        let samples = ((band + 1) / 2) * ((w + 1) / 2)
+        while end > 0 && unchanged(end - 1) { end -= 1 }
+        var start = 0
+        while start < end && unchanged(start) { start += 1 }
+        let movingHeight = end - start
+        let minOverlap = max(3, min(16, movingHeight / 10))
+        guard movingHeight > minOverlap else { return .stationary }
 
-        func sad(_ s: Int) -> Int {
-            let bTop = aTop - s
-            var sum = 0, dy = 0
-            while dy < band {
-                let ai = (aTop + dy) * w
-                let bi = (bTop + dy) * o.w
-                var x = 0
-                while x < w { sum += abs(Int(px[ai+x]) - Int(o.px[bi+x])); x += 2 }
-                dy += 2
+        // Суммируем яркость в полосках по 16 столбцов, сохраняя все строки.
+        // Так поиск по 4К-кадру не пропускает даже сдвиг на один пиксель.
+        let bins = (columns.count + 15) / 16
+        func rowProfile(_ pixels: [UInt8]) -> [Int] {
+            var profile = [Int](repeating: 0, count: movingHeight * bins)
+            for y in 0..<movingHeight {
+                for x in columns {
+                    profile[y * bins + (x - margin) / 16] += Int(pixels[(start + y) * w + x])
+                }
             }
-            return sum
+            return profile
         }
-        // Полный поиск шагом 1: у резкого контента минимум SAD может быть «острым»
-        // (1 px), грубый шаг его промахивает. Стоимость мала (sad() уже прорежен по x/y).
-        var best = 0, bestVal = sad(0)
-        for shift in 1...aTop {
-            if bestVal == 0 { break }
-            let score = sad(shift)
-            if score < bestVal { bestVal = score; best = shift }
+        let previous = rowProfile(px), current = rowProfile(next.px)
+        var best = 0
+        var bestError = Double.infinity
+        for shift in 0...(movingHeight - minOverlap) {
+            let count = (movingHeight - shift) * bins
+            let limit = bestError * Double(count)
+            let offset = shift * bins
+            var sum = 0
+            for index in 0..<count {
+                sum += abs(previous[index + offset] - current[index])
+                if Double(sum) >= limit { break }
+            }
+            let error = Double(sum) / Double(count)
+            if error < bestError {
+                best = shift
+                bestError = error
+                if sum == 0 { break }
+            }
         }
-        // Нет уверенного совпадения — прокрутки фактически не было (или контент сменился).
-        return bestVal < 26 * samples ? ScrollMatch(shift: best, footer: h - end) : .stationary
+        guard best > 0 else { return .stationary }
+
+        // Проверяем выбранный сдвиг по всем пикселям, включая тонкие линии.
+        var difference = 0, stationary = 0
+        for y in start..<(end - best) {
+            for x in columns {
+                let i = y * w + x
+                let value = Int(next.px[i])
+                difference += abs(Int(px[i + best * w]) - value)
+                stationary += abs(Int(px[i]) - value)
+            }
+        }
+        guard difference < stationary, difference < 26 * columns.count * (movingHeight - best) else {
+            return .stationary
+        }
+        return ScrollMatch(shift: best, footer: h - end)
     }
 }
-
 
 struct ScrollMatch {
     let shift: Int

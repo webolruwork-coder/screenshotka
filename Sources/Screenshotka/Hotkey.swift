@@ -52,7 +52,10 @@ struct HotkeyShortcut: Equatable {
     let keyCode: Int
     let modifiers: Int
 
-    var isUsable: Bool { modifiers != 0 }
+    var isUsable: Bool {
+        let supported = Int(cmdKey | controlKey | optionKey | shiftKey)
+        return UInt16(exactly: keyCode) != nil && modifiers != 0 && modifiers & ~supported == 0
+    }
 
     var displayString: String {
         guard isUsable else { return NSLocalizedString("Записать хоткей", comment: "") }

@@ -241,3 +241,7 @@
 
 "Идёт запись · %@ — остановить" = "Recording · %@ to stop";
 "Зарезервировано" = "Reserved";
+
+"Не удалось скопировать файл" = "Couldn’t copy the file";
+"Файл изменился или удалён. История обновлена." = "File changed or deleted. History refreshed.";
+"Для записи микрофона нужна macOS 15 или новее." = "Microphone recording requires macOS 15 or later.";

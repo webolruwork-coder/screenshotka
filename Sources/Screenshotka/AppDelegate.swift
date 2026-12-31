@@ -2,7 +2,7 @@ import AppKit
 import AVFoundation
 import Sparkle
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     private enum AreaCapturePurpose {
         case standard
         case copy
@@ -16,7 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var overlay: SelectionOverlayController?
     private var previews: [PreviewPanel] = []
     private var editors: [EditorWindowController] = []
-    private let recorder = ScreenRecorder()
+    private let recorder: ScreenRecorder
     private var recorderBar: RecorderBarController?
     private var optionsBar: RecordOptionsBar?
     private var cameraBubble: CameraBubble?
@@ -35,7 +35,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingRecording = false
     /// «Занято» во время асинхронного захвата заморозки перед показом оверлея области —
     /// защита от наслоения при быстрых повторных нажатиях хоткея.
-    private var pendingAreaCapture = false
+    private var pendingCapture = false
+    private var pendingSaves = 0
+    private var terminating = false
     /// Приложение, активное ДО показа оверлея. Оверлей активирует нас (ради Esc/Пробела),
     /// отчего окна в live-снимках выглядели неактивными: серый «светофор», урезанная тень.
     /// Перед живым захватом возвращаем активацию — как у системной ⌘⇧4, которая фокус
@@ -48,6 +50,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private(set) lazy var updaterController = SPUStandardUpdaterController(startingUpdater: true,
                                                                           updaterDelegate: self,
                                                                           userDriverDelegate: nil)
+
+    init(recorder: ScreenRecorder = ScreenRecorder()) {
+        self.recorder = recorder
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = buildMainMenu()
@@ -78,6 +85,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ProcessInfo.processInfo.environment["SK_UPDATE_SELFTEST"] != nil {
             FileHandle.standardError.write(NSLocalizedString("SELFTEST: запуск проверки обновлений…\n", comment: "").data(using: .utf8)!)
             updaterController.updater.checkForUpdateInformation()
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if terminating { return .terminateCancel }
+        // При запуске, перезапуске или экспорте файл ещё нельзя завершить.
+        if pendingCapture || pendingRecording || recorder.state == .starting || recorder.state == .finishing ||
+            videoEditors.contains(where: { $0.isExporting }) {
+            NSSound.beep()
+            return .terminateCancel
+        }
+        guard recorder.state != .idle || pendingSaves > 0 else { return .terminateNow }
+        // terminateLater запускает вложенный цикл AppKit. Когда выход запрошен
+        // из MainActor, он блокирует задачу финализации. Повторяем выход после записи.
+        terminating = true
+        if recorder.state != .idle {
+            Task { await recorder.stop() }
+        }
+        return .terminateCancel
+    }
+
+    private func finishPendingTermination(success: Bool) {
+        guard terminating else { return }
+        guard success else { terminating = false; return }
+        if recorder.state == .idle && pendingSaves == 0 {
+            terminating = false
+            NSApp.terminate(nil)
         }
     }
 
@@ -264,7 +298,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Capture flow
 
     private var canSelectCapture: Bool {
-        overlay == nil && !pendingAreaCapture && optionsBar == nil && !pendingRecording && recorder.state == .idle
+        !terminating && overlay == nil && !pendingCapture && optionsBar == nil && !pendingRecording && recorder.state == .idle
+    }
+
+    // Оверлей уже закрыт, но ScreenCaptureKit ещё ждёт кадр. До возврата
+    // предыдущего фокуса второй оверлей перезаписал бы источник первого снимка.
+    private func captureAfterSelection(_ operation: @escaping (AppDelegate) async -> Void) {
+        guard canSelectCapture else { return }
+        pendingCapture = true
+        Task { @MainActor in
+            defer { pendingCapture = false }
+            await operation(self)
+        }
     }
 
     @objc func captureArea() {
@@ -290,13 +335,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func beginAreaCapture(_ purpose: AreaCapturePurpose) {
         guard ensureScreenCaptureAccess() else { return }
         // overlay==nil закрывает повторное нажатие, когда оверлей УЖЕ открыт.
-        // pendingAreaCapture закрывает асинхронное окно заморозки (~300мс между нажатием
+        // pendingCapture закрывает асинхронное окно заморозки (~300мс между нажатием
         // и появлением оверлея): без него каждое повторное нажатие запускало новый захват
         // экрана и оверлеи/кадры наслаивались — «ерунда» при быстрых нажатиях.
         guard canSelectCapture else { return }
         frontmostBeforeOverlay = NSWorkspace.shared.frontmostApplication
         if Settings.shared.freezeScreen {
-            pendingAreaCapture = true
+            pendingCapture = true
             // Прицел — сразу, как в системной ⌘⇧4: заморозка занимает заметное время,
             // и смена стрелки на прицел после этой паузы читается глазом как «скачок» курсора.
             SelectionView.reticleCursor.set()
@@ -315,7 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // Неизменяемая копия — чтобы не захватывать var через границу MainActor (Swift 6).
                 let frozenResult = frozen
                 await MainActor.run { [weak self] in
-                    self?.pendingAreaCapture = false
+                    self?.pendingCapture = false
                     self?.presentAreaOverlay(frozen: frozenResult, purpose: purpose)
                 }
             }
@@ -332,16 +377,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.overlay = nil
             switch result {
             case .image(let cg, let scale):
+                self?.restoreFrontmostAfterCapture()
                 self?.handleAreaCaptured(cg, purpose: purpose, scale: scale)   // заморозка — кадр готов
             case .area(let rect, let screen):
                 let scale = screen.backingScaleFactor
-                Task { [weak self] in await self?.performAreaCapture(rect: rect, screen: screen, scale: scale, purpose: purpose) }
+                self?.captureAfterSelection { await $0.performAreaCapture(rect: rect, screen: screen, scale: scale, purpose: purpose) }
             case .window(let id):
                 // Пробел в оверлее области → выбор окна (как ⌘⇧4 → Пробел). Purpose
                 // сохраняем: «снять область в буфер» + Пробел копирует снимок окна и т.д.
-                Task { [weak self] in await self?.performWindowCapture(id, purpose: purpose) }
+                self?.captureAfterSelection { await $0.performWindowCapture(id, purpose: purpose) }
             default:
-                break
+                self?.restoreFrontmostAfterCapture()
             }
         }
     }
@@ -354,8 +400,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay = controller
         controller.present(mode: .window) { [weak self] result in
             self?.overlay = nil
-            guard case let .window(id) = result else { return }
-            Task { [weak self] in await self?.performWindowCapture(id) }
+            guard case let .window(id) = result else {
+                self?.restoreFrontmostAfterCapture()
+                return
+            }
+            self?.captureAfterSelection { await $0.performWindowCapture(id) }
         }
     }
 
@@ -366,7 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
         guard let screen else { return }
         let scale = screen.backingScaleFactor
-        Task { await performFullscreenCapture(screen: screen, scale: scale) }
+        captureAfterSelection { await $0.performFullscreenCapture(screen: screen, scale: scale) }
     }
 
     /// Прокрутка захвата: длинный снимок прокручиваемого окна.
@@ -389,7 +438,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.present(mode: .window) { [weak self] result in
             self?.overlay = nil
             guard case let .window(id) = result else { return }
-            Task { [weak self] in await self?.performScrollingCapture(id) }
+            self?.captureAfterSelection { await $0.performScrollingCapture(id) }
         }
     }
 
@@ -399,8 +448,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         do {
-            let cg = try await ScrollingCapture.capture(windowID: id, cocoaFrame: frame)
-            await MainActor.run { self.handleCaptured(cg) }
+            let scale = ScreenCapturer.windowScale(for: frame)
+            let cg = try await ScrollingCapture.capture(windowID: id, cocoaFrame: frame, scale: scale)
+            await MainActor.run { self.handleCaptured(cg, scale: scale) }
         } catch {
             await MainActor.run { self.handleError(error) }
         }
@@ -577,10 +627,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.toolTip = nil
         let copyMode = videoCopyMode
         videoCopyMode = false
+        if terminating {
+            finishPendingTermination(success: url != nil)
+            return
+        }
         guard let url else { return }
         if copyMode {
-            ImageStore.copyFileToClipboard(url)
-            showVideoCopyPreview(url)
+            if ImageStore.copyFileToClipboard(url) {
+                showVideoCopyPreview(url)
+            } else {
+                NSSound.beep()
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
             return
         }
         if Settings.shared.openAfterRecording {
@@ -593,8 +651,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Плашка в углу экрана после записи в режиме «и скопировать»: миниатюра видео,
     /// перетаскивание отдаёт сам файл, клик открывает видеоредактор. Файл уже в буфере.
     private func showVideoCopyPreview(_ url: URL) {
-        Task.detached { [weak self] in   // copyCGImage блокирует — не держим главный поток
-            let thumb = Self.videoThumbnail(url: url)
+        Task.detached { [weak self] in
+            let thumb = await Self.videoThumbnail(url: url)
             let duration = await Self.videoDuration(url: url)
             await MainActor.run { [weak self] in
                 guard let self else { return }
@@ -602,7 +660,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let panel = PreviewPanel(image: cg, dragURL: url, videoDuration: duration,
                                          avoiding: self.previews.map(\.frame))
                 panel.onCopy = { ImageStore.copyFileToClipboard(url) }
-                panel.onSave = { ImageStore.saveVideoWithDialog(url) }
+                panel.onSave = { ImageStore.saveVideoWithDialog(url, completion: $0) }
                 panel.onAnnotate = { [weak self, weak panel] in
                     panel?.dismissAnimated { self?.openVideoEditor(url) }
                     if let panel { self?.previews.removeAll { $0 == panel } }
@@ -617,15 +675,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Первый кадр записи как миниатюра для плашки. Выполняется вне MainActor.
-    nonisolated private static func videoThumbnail(url: URL) -> CGImage? {
+    nonisolated private static func videoThumbnail(url: URL) async -> CGImage? {
         let asset = AVURLAsset(url: url)
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.maximumSize = CGSize(width: 448, height: 296)
-        if let cg = try? gen.copyCGImage(at: CMTime(seconds: 0.1, preferredTimescale: 600), actualTime: nil) {
+        if let cg = try? await gen.image(at: CMTime(seconds: 0.1, preferredTimescale: 600)).image {
             return cg
         }
-        return try? gen.copyCGImage(at: .zero, actualTime: nil)
+        return try? await gen.image(at: .zero).image
     }
 
     /// Длительность записи в секундах (для бейджа на плашке). Современный async-API
@@ -660,10 +718,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.title = " 0:00"
         recordTimer?.invalidate()
         recordTimer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self, self.recorder.state == .recording else { return }
-            self.recordSeconds += 1
-            let m = self.recordSeconds / 60, s = self.recordSeconds % 60
-            self.statusItem.button?.title = String(format: " %d:%02d", m, s)
+            MainActor.assumeIsolated {
+                guard let self, self.recorder.state == .recording else { return }
+                self.recordSeconds += 1
+                let m = self.recordSeconds / 60, s = self.recordSeconds % 60
+                self.statusItem.button?.title = String(format: " %d:%02d", m, s)
+            }
         }
         if let t = recordTimer { RunLoop.main.add(t, forMode: .common) }   // тикает и при открытом меню/перетаскивании
     }
@@ -694,15 +754,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Лёгкое мигание индикатора записи (как «идёт съёмка»). Уважает «Уменьшить движение».
     private func startBlink() {
         guard !Theme.reduceMotion, let button = statusItem.button else { return }
-        blinkTimer = Timer(timeInterval: 0.65, repeats: true) { [weak self] _ in
-            guard let button = self?.statusItem.button else { return }
+        blinkTimer = Timer(timeInterval: 0.65, repeats: true) { [weak button] _ in
+            guard let button else { return }
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.32
                 button.animator().alphaValue = (button.alphaValue > 0.7) ? 0.45 : 1.0
             }
         }
         if let t = blinkTimer { RunLoop.main.add(t, forMode: .common) }
-        _ = button
     }
 
     /// Возвращает активацию приложению, которое было активно до оверлея, и даёт
@@ -752,13 +811,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // а не NSScreen.main: иначе и захват, и опция «1×» работали в неверном масштабе.
         let (targetPID, scale) = await MainActor.run { () -> (pid_t?, CGFloat) in
             let info = ScreenCapturer.onscreenWindows().first { $0.id == id }
-            let screen = info.flatMap { win in
-                NSScreen.screens.max { a, b in
-                    let ia = a.frame.intersection(win.frameCocoa), ib = b.frame.intersection(win.frameCocoa)
-                    return ia.width * ia.height < ib.width * ib.height
-                }
-            }
-            return (info?.pid, screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+            return (info?.pid, ScreenCapturer.windowScale(for: info?.frameCocoa))
         }
         // Дольше, чем у области: кроссфейд «светофора» и дорастание полной тени
         // занимают ~0.3–0.4 с (замерено: на 300 мс кнопки ловились полунасыщенными).
@@ -779,20 +832,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handleCaptured(_ cg: CGImage, scale: CGFloat = 2) {
         playShutter()
-        if Settings.shared.copyToClipboard { ImageStore.copyToClipboard(cg) }
+        let shouldCopy = Settings.shared.copyToClipboard
+        let copied = shouldCopy && ImageStore.copyToClipboard(cg)
+        if shouldCopy && !copied { NSSound.beep() }
         if Settings.shared.autoSave {
-            // Кодирование (особенно HEIC на больших Retina-кадрах) — не на главном потоке,
-            // иначе UI подвисает после каждого снимка. Превью показываем после записи,
-            // чтобы drag из превью отдавал уже готовый файл.
-            Task.detached(priority: .userInitiated) { [weak self] in
-                let url = ImageStore.saveToDefaultFolder(cg, scale: scale)
-                await MainActor.run { [weak self] in
-                    guard let self, Settings.shared.showPreview else { return }
-                    self.showPreview(cg, scale: scale, dragURL: url)
+            saveCapture(cg, scale: scale, preview: Settings.shared.showPreview || (shouldCopy && !copied))
+        } else if Settings.shared.showPreview || !copied {
+            // Хотя бы один путь к снимку должен остаться доступным.
+            showPreview(cg, scale: scale, pinned: !copied && !Settings.shared.showPreview)
+        }
+    }
+
+    private func saveCapture(_ image: CGImage, scale: CGFloat, preview: Bool) {
+        pendingSaves += 1
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let url = ImageStore.saveToDefaultFolder(image, scale: scale)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.pendingSaves -= 1
+                self.finishPendingTermination(success: url != nil)
+                guard let url else {
+                    NSSound.beep()
+                    self.showPreview(image, scale: scale, pinned: true)
+                    return
                 }
+                if preview { self.showPreview(image, scale: scale, dragURL: url) }
             }
-        } else if Settings.shared.showPreview {
-            showPreview(cg, scale: scale)
         }
     }
 
@@ -802,13 +867,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             handleCaptured(cg, scale: scale)   // звук уже внутри
         case .copy:
             playShutter()
-            ImageStore.copyToClipboard(cg)
-            showCopyConfirmation(cg, scale: scale)
+            if ImageStore.copyToClipboard(cg) {
+                showCopyConfirmation(cg, scale: scale)
+            } else {
+                NSSound.beep()
+                showPreview(cg, scale: scale, pinned: true)
+            }
         case .save:
             playShutter()
-            Task.detached(priority: .userInitiated) {
-                ImageStore.saveToDefaultFolder(cg, scale: scale)
-            }
+            saveCapture(cg, scale: scale, preview: false)
         case .annotate:
             playShutter()
             openEditor(cg, scale: scale)
@@ -832,7 +899,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let panel = PreviewPanel(image: cg, initiallyPinned: pinned, dragURL: dragURL,
                                  avoiding: previews.map(\.frame))
         panel.onCopy = { ImageStore.copyToClipboard(cg) }
-        panel.onSave = { ImageStore.saveWithDialog(cg, scale: scale) }
+        panel.onSave = { done in ImageStore.saveWithDialog(cg, scale: scale) { _ in done() } }
         panel.onAnnotate = { [weak self, weak panel] in
             panel?.dismissAnimated { self?.openEditor(cg, scale: scale) }
             if let panel { self?.previews.removeAll { $0 == panel } }
@@ -848,7 +915,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let panel = PreviewPanel(image: cg, avoiding: previews.map(\.frame))
         // Окно живёт ~6 c — кнопки должны работать (раньше при 0.7 c было незаметно).
         panel.onCopy = { ImageStore.copyToClipboard(cg) }
-        panel.onSave = { ImageStore.saveWithDialog(cg, scale: scale) }
+        panel.onSave = { done in ImageStore.saveWithDialog(cg, scale: scale) { _ in done() } }
         panel.onAnnotate = { [weak self, weak panel] in
             panel?.dismissAnimated { self?.openEditor(cg, scale: scale) }
             if let panel { self?.previews.removeAll { $0 == panel } }

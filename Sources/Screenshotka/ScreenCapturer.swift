@@ -68,6 +68,12 @@ enum ScreenCapturer {
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 
+    @MainActor static func windowScale(for frame: CGRect?) -> CGFloat {
+        guard let frame else { return NSScreen.main?.backingScaleFactor ?? 1 }
+        let screen = NSScreen.screens.max { $0.frame.intersection(frame).area < $1.frame.intersection(frame).area }
+        return screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+    }
+
     /// Снимок окна по его идентификатору (ScreenCaptureKit).
     ///
     /// С тенью: холсту SCK нельзя задать размер «окно+тень» напрямую — размеры системной
@@ -88,11 +94,7 @@ enum ScreenCapturer {
         } else {
             let winFrame = window.frame
             resolvedScale = await MainActor.run {
-                let cocoa = Self.cocoaFrame(forCGWindowBounds: winFrame)
-                let screen = cocoa.flatMap { f in
-                    NSScreen.screens.max { $0.frame.intersection(f).area < $1.frame.intersection(f).area }
-                }
-                return screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+                windowScale(for: cocoaFrame(forCGWindowBounds: winFrame))
             }
         }
         let filter = SCContentFilter(desktopIndependentWindow: window)
