@@ -209,7 +209,6 @@ final class SelectionView: NSView {
     private var dragStart: CGPoint?
     private var selection: CGRect? { didSet { needsDisplay = true } }
     private var cursorPoint: CGPoint = .zero
-    private var isDragging = false
 
     // Режим окна.
     private var windowInfos: [WindowInfo] = []
@@ -374,7 +373,6 @@ final class SelectionView: NSView {
             return
         }
         dragStart = p
-        isDragging = true
         selection = CGRect(origin: p, size: .zero)
         activeCursor.set()
     }
@@ -390,13 +388,15 @@ final class SelectionView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         guard !dismissed else { return }
-        guard !isWindowSelecting else { return }
-        isDragging = false
+        guard !isWindowSelecting, let start = dragStart else { return }
+        let end = convert(event.locationInWindow, from: nil)
+        selection = rect(from: start, to: end)
         dragStart = nil
         // Перетаскивание vs клик: реальным выделением считаем сдвиг хотя бы на ~3pt по любой
         // оси — тогда снимаем даже маленькую/тонкую область. Иначе это просто клик.
         let isDrag = selection.map { max($0.width, $0.height) >= 3 } ?? false
         if isDrag, let sel = selection {
+            guard !sel.isEmpty else { complete(.cancelled); return }
             if mode == .video { emitVideoArea(local: sel) } else { confirmArea(sel) }
         } else if mode == .video {
             // Видео: клик без выделения — записываем весь экран (как договорились).
@@ -437,10 +437,9 @@ final class SelectionView: NSView {
     /// Выбор окна: для видео — записываем его область, для скриншота — отдаём id окна.
     private func selectWindow(_ hovered: (id: CGWindowID, localRect: CGRect)) {
         if mode == .video {
-            let g = CGRect(x: hovered.localRect.minX + screenRef.frame.minX,
-                           y: hovered.localRect.minY + screenRef.frame.minY,
-                           width: hovered.localRect.width, height: hovered.localRect.height)
-            complete(.videoArea(g, screenRef))
+            let visible = hovered.localRect.intersection(bounds)
+            guard !visible.isEmpty else { return }
+            emitVideoArea(local: visible)
         } else {
             complete(.window(hovered.id))
         }
@@ -485,7 +484,7 @@ final class SelectionView: NSView {
     // MARK: - Geometry
 
     private func rect(from a: CGPoint, to b: CGPoint) -> CGRect {
-        CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
+        CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y)).intersection(bounds)
     }
 
     // MARK: - Drawing

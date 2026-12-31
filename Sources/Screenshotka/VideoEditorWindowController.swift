@@ -11,7 +11,6 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
     private let playerView = AVPlayerView()
     private let timeline = TrimTimelineView()
 
-    private var duration: CMTime = .zero
     private var naturalSize: CGSize = .init(width: 1280, height: 720)
     private var videoFPS: Double = Double(Settings.shared.videoFPS)
 
@@ -52,10 +51,7 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
     }
     /// Обрезан ли диапазон (триммер сдвинут от краёв).
     private var isTrimmed: Bool {
-        let dur = CMTimeGetSeconds(duration)
-        let start = CMTimeGetSeconds(timeline.startTime)
-        let end = CMTimeGetSeconds(timeline.endTime)
-        return start > 0.05 || (dur > 0 && end < dur - 0.05)
+        timeline.startFrac > 0 || timeline.endFrac < 1
     }
 
     /// Нужно ли реально перекодировать видео. Перекодирование требуется только при
@@ -381,11 +377,12 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
 
     private func loadAsset() async {
         let dur = (try? await asset.load(.duration)) ?? .zero
-        var size = CGSize(width: 1280, height: 720)
+        var size = CGSize.zero
         var fps = Double(Settings.shared.videoFPS)
         if let track = try? await asset.loadTracks(withMediaType: .video).first {
             if let n = try? await track.load(.naturalSize) {
-                size = CGSize(width: abs(n.width), height: abs(n.height))
+                let transform = (try? await track.load(.preferredTransform)) ?? .identity
+                size = CGRect(origin: .zero, size: n).applying(transform).standardized.size
             }
             if let rate = try? await track.load(.nominalFrameRate), rate > 0 {
                 fps = Double(rate)
@@ -393,15 +390,19 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
         }
         await MainActor.run {
             guard !self.finished, !Task.isCancelled else { return }
-            self.duration = dur
+            guard dur.isNumeric, dur.seconds > 0, size.width > 0, size.height > 0 else {
+                self.sizeLabel.stringValue = NSLocalizedString("Не удалось экспортировать видео", comment: "")
+                self.convertButton?.isEnabled = false
+                return
+            }
             self.naturalSize = size
             self.videoFPS = fps
             self.setupDimPresets()
             self.fpsPopup.item(at: 0)?.title = String(format: NSLocalizedString("Как в источнике (%d fps)", comment: ""), Int(self.videoFPS.rounded()))
             self.timeline.configure(asset: self.asset, duration: dur)
             self.updateEstimate()
-            self.assetLoaded = CMTimeGetSeconds(dur) > 0
-            self.convertButton?.isEnabled = self.assetLoaded
+            self.assetLoaded = true
+            self.convertButton?.isEnabled = true
             // Первый кадр мог прийти уже после показа окна — обновим раскладку плеера.
             self.nudgePlayerLayout()
         }
@@ -469,16 +470,16 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
     private var trimDuration: Double {
         max(0.1, CMTimeGetSeconds(timeline.endTime) - CMTimeGetSeconds(timeline.startTime))
     }
-    private var estimatedBytes: Int64 {
+    private var estimatedBytes: Double {
         let s = effectiveRenderSize()   // учитываем авто-1080p, чтобы оценка совпадала с реальностью
         let bpp = 0.04 + qualitySlider.doubleValue * 0.16   // битность на пиксель·кадр
         let fps = selectedFPS                               // выбранный пользователем fps
         let videoBps = bpp * Double(s.width) * Double(s.height) * fps
         let audioBps = (audioMode == .mute) ? 0 : 128_000.0
-        return Int64((videoBps + audioBps) * trimDuration / 8.0)
+        return (videoBps + audioBps) * trimDuration / 8.0
     }
     private func updateEstimate() {
-        let mb = Double(estimatedBytes) / 1_048_576.0
+        let mb = estimatedBytes / 1_048_576.0
         sizeLabel.stringValue = String(format: NSLocalizedString("≈ %.1f МБ", comment: ""), mb)
         updateQualityLabel()
     }
@@ -490,6 +491,13 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
 
     private func export() {
         guard assetLoaded, !isExporting, !finished else { return }
+        // Размер кадра в настройках HEVC и лимит AVAssetExportSession должны быть представимы.
+        guard let width = Int32(widthField.stringValue), width > 0,
+              let height = Int32(heightField.stringValue), height > 0,
+              let byteLimit = Int64(exactly: (estimatedBytes * 1.3).rounded()) else {
+            NSSound.beep()
+            return
+        }
         isExporting = true
         player.pause()
 
@@ -509,14 +517,17 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
 
         beginProgressUI()   // мгновенная обратная связь (<100 мс): спиннер + «Подготовка…»
 
-        let out = ImageStore.uniqueURL(in: Settings.shared.saveFolder, name: String(format: NSLocalizedString("Видео %@", comment: ""), Self.stamp()), ext: "mp4")
+        let folder = Settings.shared.saveFolder
+        let name = String(format: NSLocalizedString("Видео %@", comment: ""), Self.stamp())
+        // Каждое окно пишет в свой файл. Итоговое имя выбираем после успешного экспорта.
+        let out = folder.appendingPathComponent(".screenshotka-\(UUID().uuidString).mp4")
         let range = CMTimeRange(start: timeline.startTime, end: timeline.endTime)
         let size = effectiveRenderSize()   // авто-1080p при перекодировании (если размер не задан вручную)
         let mute = (audioMode == .mute)
         // Лимит размера — это и есть рычаг «качества» для пресета HEVCHighestQuality.
         // Применяем только если пользователь сам двигал слайдер, и с запасом 30%:
         // эвристика bpp занижает оценку для динамичного контента.
-        let limit: Int64 = qualityTouched ? Int64(Double(estimatedBytes) * 1.3) : 0
+        let limit: Int64 = qualityTouched ? byteLimit : 0
         let fps = selectedFPS
         let reencode = needsReencode   // false → быстрый passthrough (обрезка/звук без перекодирования)
 
@@ -540,14 +551,11 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
             await MainActor.run {
                 self.exportSession = nil
                 self.isExporting = false
-                if !ok {
-                    // Убираем недописанный/битый файл при ошибке или отмене экспорта.
-                    try? FileManager.default.removeItem(at: out)
-                }
-                if self.finished { return }   // окно уже закрыли/отменили
-                if ok {
-                    self.exportedURL = out
-                    ImageStore.copyFileToClipboard(out)
+                defer { try? FileManager.default.removeItem(at: out) }
+                guard !self.finished else { return }
+                if ok, let saved = Self.finishExport(out, in: folder, name: name) {
+                    self.exportedURL = saved
+                    ImageStore.copyFileToClipboard(saved)
                     self.finishProgressUI(success: true)   // «Готово ✓» → короткая пауза → закрытие
                 } else {
                     self.finishProgressUI(success: false)
@@ -603,6 +611,19 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    static func finishExport(_ staged: URL, in folder: URL, name: String) -> URL? {
+        for _ in 0..<1000 {
+            let url = ImageStore.uniqueURL(in: folder, name: name, ext: "mp4")
+            do {
+                try FileManager.default.moveItem(at: staged, to: url)
+                return url
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {
+                continue
+            } catch { return nil }
+        }
+        return nil
+    }
+
     private static func stamp() -> String {
         let f = DateFormatter(); f.dateFormat = NSLocalizedString("yyyy-MM-dd 'в' HH.mm.ss", comment: ""); return f.string(from: Date())
     }
@@ -623,7 +644,7 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
         let durSec = CMTimeGetSeconds(assetDuration)
         let startS = max(0, min(CMTimeGetSeconds(range.start), durSec))
         let endS = max(startS, min(CMTimeGetSeconds(range.end), durSec))
-        guard endS - startS >= 0.05 else { return false }
+        guard endS > startS else { return false }
         // Кламп в CMTime: квантование секунд в timescale 600 может дать end чуть БОЛЬШЕ
         // точной длительности дорожки — insertTimeRange такого не прощает.
         let startT = min(CMTime(seconds: startS, preferredTimescale: 600), assetDuration)
@@ -643,7 +664,7 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
             }
         }
 
-        try? FileManager.default.removeItem(at: outURL)
+        guard !FileManager.default.fileExists(atPath: outURL.path) else { return false }
         guard let session = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) else { return false }
         onSession?(session)
 
@@ -674,7 +695,7 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
         // HEVC-пресет: H.265 даёт тот же визуальный результат при ~40–50% меньшем размере.
         guard let track = try? await asset.loadTracks(withMediaType: .video).first,
               let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHEVCHighestQuality) else { return false }
-        try? FileManager.default.removeItem(at: outURL)
+        guard !FileManager.default.fileExists(atPath: outURL.path) else { return false }
         let assetDuration = (try? await asset.load(.duration)) ?? range.duration
         let natural = (try? await track.load(.naturalSize)) ?? renderSize
         let pref = (try? await track.load(.preferredTransform)) ?? .identity
@@ -683,7 +704,7 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
         let durSec = CMTimeGetSeconds(assetDuration)
         let startS = max(0, min(CMTimeGetSeconds(range.start), durSec))
         let endS = max(startS, min(CMTimeGetSeconds(range.end), durSec))
-        guard endS - startS >= 0.05 else { return false }
+        guard endS > startS else { return false }
 
         // Кламп размера к чётным значениям >= 16.
         var w = Int(renderSize.width.rounded()), h = Int(renderSize.height.rounded())
@@ -694,7 +715,7 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
         let displayRect = CGRect(origin: .zero, size: natural).applying(pref)
         let dispW = abs(displayRect.width), dispH = abs(displayRect.height)
         let sx = size.width / max(1, dispW), sy = size.height / max(1, dispH)
-        let normalize = CGAffineTransform(translationX: -min(0, displayRect.minX), y: -min(0, displayRect.minY))
+        let normalize = CGAffineTransform(translationX: -displayRect.minX, y: -displayRect.minY)
         let finalTransform = pref.concatenating(normalize).concatenating(CGAffineTransform(scaleX: sx, y: sy))
 
         session.videoComposition = makeVideoComposition(track: track, duration: assetDuration,
@@ -874,10 +895,12 @@ final class TrimTimelineView: NSView {
     override func mouseDown(with event: NSEvent) {
         onBeginInteraction?()   // пауза: при выборе диапазона видео не играет
         let p = convert(event.locationInWindow, from: nil)
-        if abs(p.x - x(startFrac)) < 16 {
+        let leftDistance = abs(p.x - x(startFrac))
+        let rightDistance = abs(p.x - x(endFrac))
+        if leftDistance < 16 && leftDistance <= rightDistance {
             drag = .left; playheadFrac = startFrac; needsDisplay = true
             onScrub?(startTime)               // превью кадра начала (in)
-        } else if abs(p.x - x(endFrac)) < 16 {
+        } else if rightDistance < 16 {
             drag = .right; playheadFrac = endFrac; needsDisplay = true
             onScrub?(endTime)                 // превью кадра конца (out)
         } else {

@@ -13,7 +13,7 @@ final class EditorView: NSView, NSTextFieldDelegate {
     private let base: CGImage
     private let imageSize: CGSize
     private lazy var baseNSImage = NSImage(cgImage: base, size: imageSize)
-    private lazy var pixelatedImage: NSImage = makePixelated()
+    private lazy var pixelatedImage: NSImage? = makePixelated()
 
     private var annotations: [Annotation] = []
     private var current: Annotation?
@@ -97,7 +97,16 @@ final class EditorView: NSView, NSTextFieldDelegate {
         else { drawOrigin.y = min(0, max(bounds.height - dh, drawOrigin.y)) }
     }
 
-    override func layout() { super.layout(); recomputeLayout() }
+    override func layout() {
+        super.layout()
+        recomputeLayout()
+        editingField?.setFrameOrigin(textFieldOrigin)
+    }
+
+    private var textFieldOrigin: CGPoint {
+        CGPoint(x: drawOrigin.x + editingPointImage.x * drawScale,
+                y: drawOrigin.y + editingPointImage.y * drawScale)
+    }
 
     private func toImage(_ p: CGPoint) -> CGPoint {
         CGPoint(x: (p.x - drawOrigin.x) / drawScale, y: (p.y - drawOrigin.y) / drawScale)
@@ -151,7 +160,9 @@ final class EditorView: NSView, NSTextFieldDelegate {
         t.scaleX(by: drawScale, yBy: drawScale)
         t.concat()
 
-        baseNSImage.draw(in: CGRect(origin: .zero, size: imageSize))
+        let imageRect = CGRect(origin: .zero, size: imageSize)
+        NSBezierPath(rect: imageRect).addClip()
+        baseNSImage.draw(in: imageRect)
         for a in annotations where a !== editingAnnotation { a.draw(pixelated: { self.pixelatedImage }) }
         current?.draw(pixelated: { self.pixelatedImage })
 
@@ -177,11 +188,15 @@ final class EditorView: NSView, NSTextFieldDelegate {
 
     override func mouseDragged(with event: NSEvent) {
         guard let a = current else { return }
+        updateStroke(a, with: event)
+        needsDisplay = true
+    }
+
+    private func updateStroke(_ a: Annotation, with event: NSEvent) {
         let raw = toImage(convert(event.locationInWindow, from: nil))
         let shift = event.modifierFlags.contains(.shift)
         a.end = constrain(start: a.start, point: raw, kind: a.kind, shift: shift)
-        if a.kind == .pen { a.points.append(raw) }
-        needsDisplay = true
+        if a.kind == .pen, a.points.last != raw { a.points.append(raw) }
     }
 
     /// Shift: линия/стрелка — углы кратно 45°; прямоугольник/овал/маркер/блюр — квадрат.
@@ -205,6 +220,7 @@ final class EditorView: NSView, NSTextFieldDelegate {
 
     override func mouseUp(with event: NSEvent) {
         guard let a = current else { return }
+        updateStroke(a, with: event)
         current = nil
         // Отбрасываем «пустые» фигуры.
         let dist = hypot(a.end.x - a.start.x, a.end.y - a.start.y)
@@ -218,10 +234,9 @@ final class EditorView: NSView, NSTextFieldDelegate {
         let existing = annotations.last { $0.kind == .text && $0.textBounds.contains(p) }
         editingAnnotation = existing
         editingPointImage = existing?.start ?? p
-        let viewPoint = CGPoint(x: drawOrigin.x + editingPointImage.x * drawScale, y: drawOrigin.y + editingPointImage.y * drawScale)
         let fontSize = existing?.fontSize ?? 28
         let width = max(220, (existing?.textBounds.width ?? 0) * drawScale + 8)
-        let field = NSTextField(frame: NSRect(x: viewPoint.x, y: viewPoint.y, width: width, height: fontSize * drawScale + 8))
+        let field = NSTextField(frame: NSRect(origin: textFieldOrigin, size: NSSize(width: width, height: fontSize * drawScale + 8)))
         field.font = NSFont.boldSystemFont(ofSize: fontSize * drawScale)
         field.stringValue = existing?.text ?? ""
         field.textColor = existing?.color ?? strokeColor
@@ -234,6 +249,7 @@ final class EditorView: NSView, NSTextFieldDelegate {
         window?.makeFirstResponder(field)
         editingField = field
         needsDisplay = true
+        onChange?()
     }
 
     private func commitTextEditing() {
@@ -241,11 +257,7 @@ final class EditorView: NSView, NSTextFieldDelegate {
         let str = field.currentEditor()?.string ?? field.stringValue
         let color = field.textColor ?? strokeColor
         let existing = editingAnnotation
-        editingAnnotation = nil
-        editingField = nil
-        field.removeFromSuperview()
-        if window?.firstResponder !== self { window?.makeFirstResponder(self) }
-        needsDisplay = true
+        closeTextField(field)
 
         var updated = annotations
         if let existing, existing.text == str && existing.color == color { return }
@@ -261,7 +273,22 @@ final class EditorView: NSView, NSTextFieldDelegate {
         apply(updated, actionName: NSLocalizedString("ввод текста", comment: "имя действия для «Отменить …»"))
     }
 
+    private func closeTextField(_ field: NSTextField) {
+        editingAnnotation = nil
+        editingField = nil
+        field.removeFromSuperview()
+        if window?.firstResponder !== self { window?.makeFirstResponder(self) }
+        needsDisplay = true
+        onChange?()
+    }
+
+    func controlTextDidChange(_ notification: Notification) { onChange?() }
+
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if selector == #selector(NSResponder.cancelOperation(_:)), let field = editingField {
+            closeTextField(field)
+            return true
+        }
         if selector == #selector(NSResponder.insertNewline(_:)) {
             commitTextEditing()
             return true
@@ -330,20 +357,26 @@ final class EditorView: NSView, NSTextFieldDelegate {
     /// текстового поля macOS; пока идёт ввод, ⌘Z откатывает буквы, а не фигуры.
     private var textUndoManager: UndoManager? { editingField?.currentEditor()?.undoManager }
 
-    var canUndo: Bool { textUndoManager?.canUndo ?? history.canUndo }
-    var canRedo: Bool { textUndoManager?.canRedo ?? history.canRedo }
+    var canUndo: Bool { editingField == nil ? history.canUndo : textUndoManager?.canUndo == true }
+    var canRedo: Bool { editingField == nil ? history.canRedo : textUndoManager?.canRedo == true }
 
     /// Стандартное действие «Правка → Отменить» (⌘Z) и кнопка тулбара.
     @objc func undo(_ sender: Any?) {
-        if let um = textUndoManager, um.canUndo { um.undo(); return }
-        commitTextEditing()
-        history.undo()
+        if editingField != nil {
+            if let manager = textUndoManager, manager.canUndo { manager.undo() }
+        } else {
+            history.undo()
+        }
+        onChange?()
     }
     /// «Правка → Повторить» (⌘⇧Z, ⌘Y).
     @objc func redo(_ sender: Any?) {
-        if let um = textUndoManager, um.canRedo { um.redo(); return }
-        commitTextEditing()
-        history.redo()
+        if editingField != nil {
+            if let manager = textUndoManager, manager.canRedo { manager.redo() }
+        } else {
+            history.redo()
+        }
+        onChange?()
     }
     /// «Правка → Копировать» (⌘C): в редакторе это копия готового снимка.
     /// Пока редактируется текст, ⌘C достаётся полю — оно выше в цепочке ответчиков.
@@ -363,18 +396,18 @@ final class EditorView: NSView, NSTextFieldDelegate {
 
     /// Экспорт в нативном разрешении (1:1) с сохранением цветового профиля исходного кадра
     /// (Display P3 / sRGB). Без аннотаций возвращаем оригинал напрямую без перекодирования.
-    func render() -> CGImage {
+    func render() -> CGImage? {
         commitTextEditing()
         if annotations.isEmpty { return base }
         let w = Int(imageSize.width.rounded()), h = Int(imageSize.height.rounded())
-        guard w > 0, h > 0 else { return base }
+        guard w > 0, h > 0 else { return nil }
         let cs: CGColorSpace = {
             if let s = base.colorSpace, s.model == .rgb { return s }
             return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         }()
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
                                   bytesPerRow: 0, space: cs,
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return base }
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         // Переворачиваем контекст, чтобы координаты (origin сверху-слева) и шрифты
         // полностью совпадали с flipped EditorView.
         ctx.translateBy(x: 0, y: CGFloat(h))
@@ -384,18 +417,18 @@ final class EditorView: NSView, NSTextFieldDelegate {
         baseNSImage.draw(in: CGRect(origin: .zero, size: imageSize))
         for a in annotations { a.draw(pixelated: { self.pixelatedImage }) }
         NSGraphicsContext.restoreGraphicsState()
-        return ctx.makeImage() ?? base
+        return ctx.makeImage()
     }
 
     // MARK: - Helpers
 
-    private func makePixelated() -> NSImage {
+    private func makePixelated() -> NSImage? {
         let ci = CIImage(cgImage: base)
-        let filter = CIFilter(name: "CIPixellate")!
+        guard let filter = CIFilter(name: "CIPixellate") else { return nil }
         filter.setValue(ci, forKey: kCIInputImageKey)
         filter.setValue(max(8, max(imageSize.width, imageSize.height) / 50), forKey: kCIInputScaleKey)
-        guard let output = filter.outputImage else { return baseNSImage }
-        guard let cg = Self.ciContext.createCGImage(output, from: ci.extent) else { return baseNSImage }
+        guard let output = filter.outputImage else { return nil }
+        guard let cg = Self.ciContext.createCGImage(output, from: ci.extent) else { return nil }
         return NSImage(cgImage: cg, size: imageSize)
     }
 }

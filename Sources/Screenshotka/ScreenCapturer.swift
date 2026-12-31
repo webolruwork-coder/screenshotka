@@ -77,7 +77,7 @@ enum ScreenCapturer {
     /// прижав к верхнему-левому углу. Поэтому снимаем с запасом и обрезаем по отступам,
     /// замеренным на самом кадре — самокалибровка, без захардкоженных размеров тени
     /// (переживёт смену теней в будущих macOS). Итог совпадает с ⌘⇧4 → Пробел.
-    static func capture(windowID: CGWindowID, scale: CGFloat? = nil) async throws -> CGImage {
+    static func capture(windowID: CGWindowID, scale: CGFloat? = nil, includeShadow: Bool = Settings.shared.screenshotWindowShadow) async throws -> CGImage {
         let content = try await shareableContent()
         guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
             throw CaptureError.noWindow
@@ -99,7 +99,6 @@ enum ScreenCapturer {
         let config = SCStreamConfiguration()
         let wPx = Int((window.frame.width * resolvedScale).rounded())
         let hPx = Int((window.frame.height * resolvedScale).rounded())
-        let includeShadow = Settings.shared.screenshotWindowShadow
         // Запас под тень: сегодняшняя системная ~112px @2x, берём с многократным запасом.
         let pad = includeShadow ? Int(300 * resolvedScale) : 0
         config.width = wPx + pad
@@ -184,10 +183,14 @@ enum ScreenCapturer {
     /// после активации в кадр попадёт всплывшее окно, а не то, что видел пользователь
     /// («снимок не того окна»). `windows` — front→back, как отдаёт onscreenWindows().
     static func activationWouldRaise(pid: pid_t, into rect: CGRect, windows: [WindowInfo]) -> Bool {
-        guard let own = windows.first(where: { $0.pid == pid && $0.frameCocoa.intersects(rect) }) else { return false }
-        return windows.prefix { $0.id != own.id }.contains {
-            $0.pid != pid && $0.frameCocoa.intersects(rect) && $0.frameCocoa.intersects(own.frameCocoa)
+        for (index, window) in windows.enumerated() where window.pid == pid {
+            let capturedPart = window.frameCocoa.intersection(rect)
+            guard !capturedPart.isEmpty else { continue }
+            if windows[..<index].contains(where: { $0.pid != pid && !$0.frameCocoa.intersection(capturedPart).isEmpty }) {
+                return true
+            }
         }
+        return false
     }
 
     // MARK: - Private

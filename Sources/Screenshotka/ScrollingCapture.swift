@@ -22,10 +22,11 @@ enum ScrollingCapture {
         // Курсор в центр окна — туда уйдут события скролла.
         let center = CGPoint(x: cocoaFrame.midX, y: cocoaFrame.midY)
         warpCursor(toCocoa: center)
-        try? await Task.sleep(nanoseconds: 150_000_000)
+        try await Task.sleep(nanoseconds: 150_000_000)
 
-        var frames: [CGImage] = [try await ScreenCapturer.capture(windowID: windowID)]
-        var grays: [GrayBuf] = [GrayBuf(frames[0])]
+        var frames: [CGImage] = [try await ScreenCapturer.capture(windowID: windowID, includeShadow: false)]
+        var previous = GrayBuf(frames[0])
+        var matches: [ScrollMatch] = []
         let H = frames[0].height
         // Шаг прокрутки в точках — ~72% высоты окна (перекрытие ~28% для надёжной склейки;
         // с запасом меньше maxS детектора сдвига).
@@ -35,33 +36,32 @@ enum ScrollingCapture {
 
         for _ in 0..<maxFrames {
             postScrollDown(points: scrollPoints, atCocoa: center)
-            try? await Task.sleep(nanoseconds: 230_000_000)
-            let img = try await ScreenCapturer.capture(windowID: windowID)
+            try await Task.sleep(nanoseconds: 230_000_000)
+            let img = try await ScreenCapturer.capture(windowID: windowID, includeShadow: false)
+            guard img.width == frames[0].width, img.height == H else { break }
             let g = GrayBuf(img)
-            // Низ достигнут, если кадр почти не изменился — выходим после 2 таких подряд.
-            if g.sadFull(grays.last!) < 5 {
+            let match = previous.match(to: g)
+            if match.shift == 0 {
                 dryRounds += 1
                 if dryRounds >= 2 { break }
                 continue
             }
             dryRounds = 0
-            frames.append(img); grays.append(g)
+            frames.append(img)
+            matches.append(match)
+            previous = g
         }
         guard frames.count > 1 else { return frames[0] }
 
-        var shifts: [Int] = []
-        for i in 1..<frames.count {
-            shifts.append(grays[i-1].verticalShift(to: grays[i]))
-        }
-        return stitch(frames, shifts: shifts, frameHeight: H)
+        return stitch(frames, matches: matches)
     }
 
     // MARK: - Склейка
 
-    private static func stitch(_ frames: [CGImage], shifts: [Int], frameHeight H: Int) -> CGImage {
-        let W = frames[0].width
-        let totalH = H + shifts.reduce(0, +)
-        let cs = CGColorSpaceCreateDeviceRGB()
+    static func stitch(_ frames: [CGImage], matches: [ScrollMatch]) -> CGImage {
+        let W = frames[0].width, H = frames[0].height
+        let totalH = H + matches.reduce(0) { $0 + $1.shift }
+        let cs = frames[0].colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(data: nil, width: W, height: totalH, bitsPerComponent: 8,
                                   bytesPerRow: 0, space: cs,
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
@@ -72,11 +72,15 @@ enum ScrollingCapture {
         ctx.draw(frames[0], in: CGRect(x: 0, y: topY - H, width: W, height: H))
         topY -= H
         for i in 1..<frames.count {
-            let s = shifts[i-1]
-            guard s > 0, s <= H,
-                  let strip = frames[i].cropping(to: CGRect(x: 0, y: H - s, width: W, height: s)) else { continue }
-            ctx.draw(strip, in: CGRect(x: 0, y: topY - s, width: W, height: s))
-            topY -= s
+            let match = matches[i - 1]
+            // Подменяем неподвижный подвал прошлой страницы новыми строками
+            // и рисуем его единожды в самом низу текущего результата.
+            let stripHeight = match.shift + match.footer
+            guard let strip = frames[i].cropping(to: CGRect(x: 0, y: H - stripHeight,
+                                                            width: W, height: stripHeight)) else { return frames[0] }
+            topY -= match.shift
+            ctx.setBlendMode(.copy)
+            ctx.draw(strip, in: CGRect(x: 0, y: topY, width: W, height: stripHeight))
         }
         return ctx.makeImage() ?? frames[0]
     }
@@ -108,7 +112,7 @@ enum ScrollingCapture {
 }
 
 /// Уменьшенный по ширине grayscale-буфер кадра (полная высота) для матчинга сдвига.
-private struct GrayBuf {
+struct GrayBuf {
     let w: Int, h: Int
     let px: [UInt8]
 
@@ -127,51 +131,51 @@ private struct GrayBuf {
         self.w = sw; self.h = sh; self.px = buf
     }
 
-    /// Средняя абсолютная разница по выборке строк (0…255). Маленькое значение = кадры совпадают.
-    func sadFull(_ o: GrayBuf) -> Int {
-        guard w == o.w, h == o.h, h > 0 else { return 999 }
-        var sum = 0, cnt = 0
-        var y = 0
-        while y < h {
-            let a = y * w, b = y * w
-            var x = 0
-            while x < w { sum += abs(Int(px[a+x]) - Int(o.px[b+x])); cnt += 1; x += 3 }
-            y += 8
-        }
-        return cnt > 0 ? sum / cnt : 999
-    }
-
     /// Вертикальный сдвиг s (в пикселях), на который контент уехал вверх от self (раннего
     /// кадра) к o (следующему, прокрученному вниз). Берём НИЖНЮЮ полосу self (она ниже
     /// любых фиксированных шапок) и ищем её в o — это ловит и крупные сдвиги, и не путается
     /// с фикс-шапками сверху.
-    func verticalShift(to o: GrayBuf) -> Int {
-        guard w == o.w, h == o.h else { return 0 }
-        let band = min(120, h / 7)            // не выше ~14% кадра, чтобы maxS покрывал крупные сдвиги
-        let aTop = h - band                   // нижняя полоса раннего кадра self
-        let minS = max(8, h / 14)
-        let maxS = h - band - 1               // s такой, что полоса в o не вылезает за верх
-        guard maxS > minS else { return 0 }
+    func match(to o: GrayBuf) -> ScrollMatch {
+        guard w == o.w, h == o.h else { return .stationary }
+        var end = h
+        while end > 0 {
+            let row = ((end - 1) * w)..<(end * w)
+            if !px[row].elementsEqual(o.px[row]) { break }
+            end -= 1
+        }
+        let band = min(120, end / 7)
+        let aTop = end - band
+        guard band > 0, aTop >= 1 else { return .stationary }
+        let samples = ((band + 1) / 2) * ((w + 1) / 2)
 
         func sad(_ s: Int) -> Int {
-            let bTop = h - s - band           // где эта полоса оказалась в o
-            if bTop < 0 { return Int.max }
-            var sum = 0, cnt = 0, dy = 0
+            let bTop = aTop - s
+            var sum = 0, dy = 0
             while dy < band {
                 let ai = (aTop + dy) * w
                 let bi = (bTop + dy) * o.w
                 var x = 0
-                while x < w { sum += abs(Int(px[ai+x]) - Int(o.px[bi+x])); cnt += 1; x += 2 }
+                while x < w { sum += abs(Int(px[ai+x]) - Int(o.px[bi+x])); x += 2 }
                 dy += 2
             }
-            return cnt > 0 ? sum / cnt : 999
+            return sum
         }
         // Полный поиск шагом 1: у резкого контента минимум SAD может быть «острым»
         // (1 px), грубый шаг его промахивает. Стоимость мала (sad() уже прорежен по x/y).
-        var best = minS, bestVal = Int.max
-        var s = minS
-        while s <= maxS { let v = sad(s); if v < bestVal { bestVal = v; best = s }; s += 1 }
+        var best = 0, bestVal = sad(0)
+        for shift in 1...aTop {
+            if bestVal == 0 { break }
+            let score = sad(shift)
+            if score < bestVal { bestVal = score; best = shift }
+        }
         // Нет уверенного совпадения — прокрутки фактически не было (или контент сменился).
-        return bestVal < 26 ? best : 0
+        return bestVal < 26 * samples ? ScrollMatch(shift: best, footer: h - end) : .stationary
     }
+}
+
+
+struct ScrollMatch {
+    let shift: Int
+    let footer: Int
+    static let stationary = ScrollMatch(shift: 0, footer: 0)
 }

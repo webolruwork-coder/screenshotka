@@ -4,6 +4,8 @@
 set -e
 cd "$(dirname "$0")"
 source ./sparkle.config
+APP_VERSION="${SCREENSHOTKA_BUILD_VERSION:-$APP_VERSION}"
+APP_BUILD="${SCREENSHOTKA_BUILD_NUMBER:-$APP_BUILD}"
 
 APP="build/Скриншотилка.app"
 APP_BASENAME="Скриншотилка.app"
@@ -37,4 +39,5 @@ create-dmg \
   "$STAGE" || true   # create-dmg возвращает ненулевой код, если не смог подписать — DMG всё равно создаётся
 
 rm -rf "$(dirname "$STAGE")"
-[ -f "$OUT" ] && echo "✓ Готово: $OUT ($(du -h "$OUT" | cut -f1))" || { echo "✗ DMG не создан"; exit 1; }
+hdiutil verify "$OUT" >/dev/null
+echo "✓ Готово: $OUT ($(du -h "$OUT" | cut -f1))"

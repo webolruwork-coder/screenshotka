@@ -25,9 +25,8 @@ NEW_VERSION="${1:-$APP_VERSION}"
 NEW_BUILD=$((APP_BUILD + 1))
 echo "→ Релиз: версия $NEW_VERSION, сборка $NEW_BUILD"
 
-# Записываем обратно в sparkle.config (build.sh подхватит)
-/usr/bin/sed -i '' -E "s/^APP_VERSION=.*/APP_VERSION=\"$NEW_VERSION\"/" sparkle.config
-/usr/bin/sed -i '' -E "s/^APP_BUILD=.*/APP_BUILD=\"$NEW_BUILD\"/" sparkle.config
+export SCREENSHOTKA_BUILD_VERSION="$NEW_VERSION"
+export SCREENSHOTKA_BUILD_NUMBER="$NEW_BUILD"
 
 if [ "$SPARKLE_GITHUB_OWNER" = "CHANGE_ME" ]; then
     echo "⚠️  В sparkle.config не задан SPARKLE_GITHUB_OWNER — appcast соберётся, но"
@@ -51,6 +50,9 @@ TAG="v$NEW_VERSION"
 PREFIX="https://github.com/$SPARKLE_GITHUB_OWNER/$SPARKLE_GITHUB_REPO/releases/download/$TAG/"
 echo "→ Генерация appcast.xml…"
 "$GEN" "$DIST" --download-url-prefix "$PREFIX"
+./verify-update.sh "$DIST"
+/usr/bin/sed -i '' -E "s/^APP_VERSION=.*/APP_VERSION=\"$NEW_VERSION\"/" sparkle.config
+/usr/bin/sed -i '' -E "s/^APP_BUILD=.*/APP_BUILD=\"$NEW_BUILD\"/" sparkle.config
 echo "  ✓ $DIST/appcast.xml"
 
 # 5. Инструкция по публикации

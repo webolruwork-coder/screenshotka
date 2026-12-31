@@ -55,10 +55,10 @@ enum ImageStore {
         guard factor < 0.999 else { return cg }
         let w = max(1, Int((CGFloat(cg.width) * factor).rounded()))
         let h = max(1, Int((CGFloat(cg.height) * factor).rounded()))
-        guard let cs = cg.colorSpace,
-              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
-                                  bytesPerRow: 0, space: cs,
-                                  bitmapInfo: cg.bitmapInfo.rawValue) else { return cg }
+        let rgb = cg.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: rgb,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return cg }
         ctx.interpolationQuality = .high
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
         return ctx.makeImage() ?? cg
@@ -170,16 +170,13 @@ enum ImageStore {
 
     /// Временный PNG для drag-and-drop из превью в другие приложения.
     /// Не удаляем сразу после drag: некоторые приложения читают файл уже после завершения drop.
-    static func dragFile(for cg: CGImage) -> URL? {
+    static func dragFile(for cg: CGImage, in folder: URL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ScreenshotkaDrag", isDirectory: true)) -> URL? {
         guard let data = pngData(from: cg) else { return nil }
-        let folder = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ScreenshotkaDrag", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             pruneDragFolder(folder)
-            let url = folder.appendingPathComponent(defaultName())
-            try data.write(to: url, options: .atomic)
-            return url
+            return writeUniquely(data, in: folder, name: nameStem(), ext: "png")
         } catch {
             NSLog("Не удалось подготовить файл для drag-and-drop: \(error)")
             return nil
@@ -207,23 +204,18 @@ enum ImageStore {
     /// Диалог «Сохранить как…». completion(true) — файл записан, completion(false) — отмена/ошибка.
     static func saveWithDialog(_ cg: CGImage, scale: CGFloat = 2, suggested: String? = nil,
                                in window: NSWindow? = nil, completion: ((Bool) -> Void)? = nil) {
+        guard let (data, ext) = encodedData(from: cg, scale: scale),
+              let contentType = UTType(filenameExtension: ext) else {
+            completion?(false)
+            return
+        }
         let panel = NSSavePanel()
-        let fmt = Settings.shared.screenshotFormat
-        let contentType: UTType = (fmt == .png) ? .png : (fmt == .jpeg ? .jpeg : .heic)
         panel.allowedContentTypes = [contentType]
-        panel.nameFieldStringValue = suggested ?? defaultName(ext: fmt.ext)
+        panel.nameFieldStringValue = suggested ?? defaultName(ext: ext)
         panel.directoryURL = Settings.shared.saveFolder
         let handler: (NSApplication.ModalResponse) -> Void = { resp in
-            guard resp == .OK, var url = panel.url, let (data, ext) = encodedData(from: cg, scale: scale) else {
-                completion?(false); return
-            }
-            // Фактический формат мог отличаться (откат HEIC→PNG) — выравниваем расширение,
-            // чтобы не записать PNG-байты в файл с .heic.
-            if url.pathExtension.lowercased() != ext {
-                url.deletePathExtension()
-                url.appendPathExtension(ext)
-            }
-            do { try data.write(to: url); completion?(true) }
+            guard resp == .OK, let url = panel.url else { completion?(false); return }
+            do { try data.write(to: url, options: .atomic); completion?(true) }
             catch { NSLog("Сохранение не удалось: \(error)"); completion?(false) }
         }
         if let window {
@@ -242,13 +234,26 @@ enum ImageStore {
         panel.begin { resp in
             guard resp == .OK, let dest = panel.url else { return }
             do {
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    try FileManager.default.removeItem(at: dest)
-                }
-                try FileManager.default.copyItem(at: url, to: dest)
+                try copyVideo(from: url, to: dest)
             } catch { NSLog("Сохранение видео не удалось: \(error)") }
         }
     }
+    /// Копируем рядом с выбранным файлом: rename заменяет его только после полной записи.
+    static func copyVideo(from source: URL, to destination: URL) throws {
+        if source.standardizedFileURL.resolvingSymlinksInPath() == destination.standardizedFileURL.resolvingSymlinksInPath() {
+            return
+        }
+        let files = FileManager.default
+        let staging = try files.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                    appropriateFor: destination, create: true)
+        defer { try? files.removeItem(at: staging) }
+        let copy = staging.appendingPathComponent("recording")
+        try files.copyItem(at: source, to: copy)
+        guard rename(copy.path, destination.path) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
+
 }
 
 // Both representations are advertised immediately. A paste before encoding finishes

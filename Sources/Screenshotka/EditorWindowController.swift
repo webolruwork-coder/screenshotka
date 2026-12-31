@@ -277,11 +277,12 @@ final class EditorWindowController: NSWindowController {
     }
 
     private func copyImage() {
-        guard ImageStore.copyToClipboard(editor.render()) else { NSSound.beep(); return }
+        guard let image = editor.render(), ImageStore.copyToClipboard(image) else { NSSound.beep(); return }
         close()   // windowWillClose → onClose
     }
     private func save() {
-        ImageStore.saveWithDialog(editor.render(), scale: captureScale, in: window) { [weak self] saved in
+        guard let image = editor.render() else { NSSound.beep(); return }
+        ImageStore.saveWithDialog(image, scale: captureScale, in: window) { [weak self] saved in
             if saved { self?.close() }   // закрываем только после успешного сохранения
         }
     }

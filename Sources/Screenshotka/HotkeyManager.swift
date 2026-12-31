@@ -33,12 +33,13 @@ final class HotkeyManager {
     /// keyCode — виртуальный код (kVK_*), modifiers — карбоновые флаги (cmdKey и т.п.).
     @discardableResult
     func register(keyCode: Int, modifiers: Int, handler: @escaping () -> Void) -> Bool {
+        guard let code = UInt32(exactly: keyCode), let flags = UInt32(exactly: modifiers) else { return false }
         let id = counter
         counter += 1
         handlers[id] = handler
         var ref: EventHotKeyRef?
         let hotKeyID = EventHotKeyID(signature: OSType(0x53534b59), id: id) // 'SSKY'
-        let status = RegisterEventHotKey(UInt32(keyCode), UInt32(modifiers), hotKeyID,
+        let status = RegisterEventHotKey(code, flags, hotKeyID,
                                          GetApplicationEventTarget(), 0, &ref)
         if status == noErr {
             registered.append(Registered(ref: ref))

@@ -5,7 +5,7 @@ import AppKit
 /// (как в CleanShot X). Перетаскивается, помнит позицию, работает на нескольких мониторах.
 final class PreviewPanel: NSPanel {
     var onAnnotate: (() -> Void)?
-    var onCopy: (() -> Void)?
+    var onCopy: (() -> Bool)?
     var onSave: (() -> Void)?
     var onClose: (() -> Void)?
 
@@ -300,8 +300,25 @@ final class PreviewPanel: NSPanel {
     private func copyTapped(_ pill: HoverButton) {
         dismissTimer?.invalidate()
         copyDismissWork?.cancel()
-        onCopy?()
+        guard onCopy?() == true else {
+            NSSound.beep()
+            if !hovering { scheduleDismiss() }
+            return
+        }
+        let title = pill.attributedTitle
+        let hover = pill.hoverBackground, background = pill.restingBackground
         applySuccessStyle(to: pill)
+        // Окно может остаться закреплённым или начать drag во время подтверждения.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak pill] in
+            guard let pill else { return }
+            pill.image = nil
+            pill.imagePosition = .noImage
+            pill.attributedTitle = title
+            pill.restingBackground = background
+            pill.hoverBackground = hover
+            pill.setAccessibilityLabel(title.string)
+            pill.isEnabled = true
+        }
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.pinned else { return }
             self.onClose?()

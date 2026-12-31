@@ -11,7 +11,39 @@ SDK="$(xcrun --show-sdk-path)"
 
 # Конфигурация авто-обновлений (версия, публичный ключ, URL фида).
 source ./sparkle.config
+APP_VERSION="${SCREENSHOTKA_BUILD_VERSION:-$APP_VERSION}"
+APP_BUILD="${SCREENSHOTKA_BUILD_NUMBER:-$APP_BUILD}"
 SPARKLE_FW="Vendor/Sparkle/Sparkle.framework"
+
+# Стабильная подпись сохраняет разрешения TCC (экран/камера/микрофон) между
+# сборками: macOS опирается на стабильный Designated Requirement
+# (identifier + certificate leaf), а не на меняющийся cdhash.
+#
+# Важно: НЕ откатываемся молча на ad-hoc и НЕ делаем `tccutil reset`.
+# Ad-hoc подпись меняется от сборки к сборке и заставляет macOS снова просить
+# разрешения. Если сертификата нет, setup-signing.sh восстановит его только для
+# новой линии подписи; при зафиксированном CODE_SIGN_CERT_SHA1 сборка упадёт,
+# чтобы случайно не выпустить обновление с другим certificate leaf.
+SIGN_KC="$HOME/Library/Keychains/screenshotka-signing.keychain-db"
+SIGN_ID="Screenshotka Dev"
+if ! security find-certificate -c "$SIGN_ID" "$SIGN_KC" >/dev/null 2>&1 ||
+   ! security find-identity -p codesigning "$SIGN_KC" 2>/dev/null | grep -q "$SIGN_ID"; then
+    echo "→ Стабильный сертификат не найден — создаю"
+    ./setup-signing.sh
+fi
+
+security unlock-keychain -p "screenshotka-dev" "$SIGN_KC" >/dev/null 2>&1 || true
+SIGN_HASH=$(security find-certificate -c "$SIGN_ID" -Z "$SIGN_KC" 2>/dev/null | awk '/SHA-1 hash:/{print $3; exit}')
+if [ -z "$SIGN_HASH" ]; then
+    echo "✗ Не удалось найти сертификат: $SIGN_ID в $SIGN_KC" >&2
+    exit 1
+fi
+if [ -n "${CODE_SIGN_CERT_SHA1:-}" ] && [ "$SIGN_HASH" != "$CODE_SIGN_CERT_SHA1" ]; then
+    echo "✗ Найден другой сертификат подписи: $SIGN_HASH" >&2
+    echo "  Ожидался: $CODE_SIGN_CERT_SHA1" >&2
+    echo "  Нельзя выпускать обновление с другим certificate leaf: у пользователей слетят macOS-разрешения." >&2
+    exit 1
+fi
 
 echo "→ Очистка"
 rm -rf "$APP"
@@ -83,51 +115,21 @@ while IFS= read -r f; do
     fi
 done < <(find "$APP/Contents/Frameworks/Sparkle.framework" -type f)
 
-# Стабильная подпись сохраняет разрешения TCC (экран/камера/микрофон) между
-# сборками: macOS опирается на стабильный Designated Requirement
-# (identifier + certificate leaf), а не на меняющийся cdhash.
-#
-# Важно: НЕ откатываемся молча на ad-hoc и НЕ делаем `tccutil reset`.
-# Ad-hoc подпись меняется от сборки к сборке и заставляет macOS снова просить
-# разрешения. Если сертификата нет, setup-signing.sh восстановит его только для
-# новой линии подписи; при зафиксированном CODE_SIGN_CERT_SHA1 сборка упадёт,
-# чтобы случайно не выпустить обновление с другим certificate leaf.
-SIGN_KC="$HOME/Library/Keychains/screenshotka-signing.keychain-db"
-SIGN_ID="Screenshotka Dev"
-if ! security find-certificate -c "$SIGN_ID" "$SIGN_KC" >/dev/null 2>&1 ||
-   ! security find-identity -p codesigning "$SIGN_KC" 2>/dev/null | grep -q "$SIGN_ID"; then
-    echo "→ Стабильный сертификат не найден — создаю"
-    ./setup-signing.sh
-fi
-
-security unlock-keychain -p "screenshotka-dev" "$SIGN_KC" >/dev/null 2>&1 || true
-SIGN_HASH=$(security find-certificate -c "$SIGN_ID" -Z "$SIGN_KC" 2>/dev/null | awk '/SHA-1 hash:/{print $3; exit}')
-if [ -z "$SIGN_HASH" ]; then
-    echo "✗ Не удалось найти сертификат: $SIGN_ID в $SIGN_KC" >&2
-    exit 1
-fi
-if [ -n "${CODE_SIGN_CERT_SHA1:-}" ] && [ "$SIGN_HASH" != "$CODE_SIGN_CERT_SHA1" ]; then
-    echo "✗ Найден другой сертификат подписи: $SIGN_HASH" >&2
-    echo "  Ожидался: $CODE_SIGN_CERT_SHA1" >&2
-    echo "  Нельзя выпускать обновление с другим certificate leaf: у пользователей слетят macOS-разрешения." >&2
-    exit 1
-fi
-
 echo "→ Подпись стабильным сертификатом: $SIGN_ID ($SIGN_HASH)"
 # Sparkle нужно переподписать ТЕМ ЖЕ сертификатом, что и приложение: его XPC-сервисы
 # проверяют, что главное приложение и хелперы подписаны одним удостоверением (Team).
 # Подписываем изнутри наружу (Apple рекомендует это вместо --deep), сохраняя
 # entitlements/flags хелперов Sparkle.
 FWP="$APP/Contents/Frameworks/Sparkle.framework"
-SIGN="codesign --force --sign $SIGN_HASH --keychain $SIGN_KC"
+SIGN=(codesign --force --sign "$SIGN_HASH" --keychain "$SIGN_KC")
 for comp in \
     "Versions/B/XPCServices/Installer.xpc" \
     "Versions/B/XPCServices/Downloader.xpc" \
     "Versions/B/Autoupdate" \
     "Versions/B/Updater.app"; do
-    $SIGN --preserve-metadata=entitlements,flags "$FWP/$comp"
+    "${SIGN[@]}" --preserve-metadata=entitlements,flags "$FWP/$comp"
 done
-$SIGN "$FWP"
+"${SIGN[@]}" "$FWP"
 codesign --force --sign "$SIGN_HASH" --keychain "$SIGN_KC" "$APP"
 echo "✓ Готово: $APP"
 echo "  Разрешения «Запись экрана», «Камера» и «Микрофон» сохраняются между сборками."

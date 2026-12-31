@@ -93,8 +93,13 @@ final class Annotation {
             color.withAlphaComponent(0.35).setFill()
             NSBezierPath(rect: r).fill()
         case .blur:
-            guard let px = pixelated() else { break }
             let r = normalizedRect
+            guard let px = pixelated() else {
+                // A failed filter must still conceal the selected area in preview and export.
+                NSColor.black.setFill()
+                NSBezierPath(rect: r).fill()
+                break
+            }
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(rect: r).addClip()
             px.draw(in: CGRect(origin: .zero, size: px.size))

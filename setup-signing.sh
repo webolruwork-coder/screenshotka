@@ -4,6 +4,7 @@
 # переживает пересборки (TCC опирается на Designated Requirement, а не на cdhash).
 # Без sudo и без пароля логина — используется выделенный keychain с известным паролем.
 set -e
+cd "$(dirname "$0")"
 
 if [ -f ./sparkle.config ]; then
     source ./sparkle.config

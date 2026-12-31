@@ -422,7 +422,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // «Запоминать последнее выделение» — пропускаем выбор области.
         if Settings.shared.rememberLastSelection, let r = Settings.shared.lastVideoRect,
-           let screen = NSScreen.screens.first(where: { $0.frame.intersects(r) }) {
+           !r.isEmpty, let screen = NSScreen.screens.first(where: { $0.frame.contains(r) }) {
             showRecordOptions(rect: r, screen: screen)
             return
         }

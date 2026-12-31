@@ -32,14 +32,20 @@ if [ "$SPARKLE_GITHUB_OWNER" = "CHANGE_ME" ]; then
 fi
 REPO="$SPARKLE_GITHUB_OWNER/$SPARKLE_GITHUB_REPO"
 
+# Тег опубликованной версии может использоваться уже установленными копиями.
+TAG="v${1:-$APP_VERSION}"
+if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+    echo "Релиз $TAG уже опубликован." >&2
+    exit 1
+fi
+
 # 2. Версия: с аргументом — бампим (новый апдейт), без — публикуем текущую как есть
 if [ -n "$1" ]; then
-    NEW_VERSION="$1"; NEW_BUILD=$((APP_BUILD + 1))
-    /usr/bin/sed -i '' -E "s/^APP_VERSION=.*/APP_VERSION=\"$NEW_VERSION\"/" sparkle.config
-    /usr/bin/sed -i '' -E "s/^APP_BUILD=.*/APP_BUILD=\"$NEW_BUILD\"/" sparkle.config
-    source ./sparkle.config
+    APP_VERSION="$1"
+    APP_BUILD=$((APP_BUILD + 1))
+    export SCREENSHOTKA_BUILD_VERSION="$APP_VERSION"
+    export SCREENSHOTKA_BUILD_NUMBER="$APP_BUILD"
 fi
-TAG="v$APP_VERSION"
 echo "→ Репозиторий: $REPO · релиз $TAG (сборка $APP_BUILD)"
 
 # 3. Создаём репозиторий, если его ещё нет
@@ -57,6 +63,28 @@ if ! gh api "repos/$REPO/commits" >/dev/null 2>&1; then
     sleep 2
 fi
 
+# Если релизы и исходники в одном репозитории, привязываем тег к собираемому коммиту.
+TARGET=()
+origin="$(git remote get-url origin 2>/dev/null || true)"
+case "${origin%.git}" in
+    "https://github.com/$REPO"|"git@github.com:$REPO"|"ssh://git@github.com/$REPO")
+        inputs=(Sources Resources Vendor/Sparkle/Sparkle.framework sparkle.config build.sh)
+        if [ -n "$(git status --porcelain -- "${inputs[@]}")" ]; then
+            echo "Перед публикацией сохраните изменения исходников и ресурсов в Git." >&2
+            exit 1
+        fi
+        head="$(git rev-parse HEAD)"
+        gh api "repos/$REPO/commits/$head" >/dev/null
+        if tag_head="$(gh api "repos/$REPO/commits/$TAG" --jq .sha 2>/dev/null)"; then
+            if [ "$tag_head" != "$head" ]; then
+                echo "Тег $TAG уже указывает на другой коммит." >&2
+                exit 1
+            fi
+        fi
+        TARGET=(--target "$head")
+        ;;
+esac
+
 # 4. Сборка + упаковка + appcast (ссылки на ассеты этого релиза)
 echo "→ Сборка…"; ./build.sh >/dev/null
 DIST="dist"; rm -rf "$DIST"; mkdir -p "$DIST"
@@ -64,36 +92,45 @@ ZIP="$DIST/Screenshotka-$APP_VERSION.zip"
 ditto -c -k --keepParent "build/Скриншотилка.app" "$ZIP"
 Vendor/Sparkle/bin/generate_appcast "$DIST" \
     --download-url-prefix "https://github.com/$REPO/releases/download/$TAG/" >/dev/null
+./verify-update.sh "$DIST"
 echo "  ✓ $ZIP + $DIST/appcast.xml"
 
 # Красивый установочный DMG (app → Applications). Делаем ПОСЛЕ appcast, чтобы он не
 # попал в фид Sparkle — обновления идут через .zip, а .dmg это для первой установки.
 DMG="$DIST/Screenshotka-$APP_VERSION.dmg"
 if command -v create-dmg >/dev/null; then
-    ./make-dmg.sh >/dev/null 2>&1 && echo "  ✓ $DMG" || echo "  ⚠ DMG не собрался (пропускаю)"
+    if ./make-dmg.sh >/dev/null 2>&1; then
+        echo "  ✓ $DMG"
+    else
+        echo "  ⚠ DMG не собрался (пропускаю)"
+        DMG=""
+    fi
 else
     echo "  ⚠ create-dmg не установлен — DMG пропущен (brew install create-dmg)"; DMG=""
 fi
 
-# 5. Публикация релиза (пересоздаём, если тег уже есть)
-if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-    gh release delete "$TAG" --repo "$REPO" --yes --cleanup-tag >/dev/null 2>&1 || true
-fi
+# 5. Публикация нового релиза.
 echo "→ Публикую релиз $TAG…"
 ASSETS=("$ZIP" "$DIST/appcast.xml")
 [ -n "$DMG" ] && [ -f "$DMG" ] && ASSETS+=("$DMG")
-gh release create "$TAG" "${ASSETS[@]}" \
+gh release create "$TAG" "${ASSETS[@]}" "${TARGET[@]}" \
     --repo "$REPO" --title "$APP_VERSION" --notes "Скриншотилка $APP_VERSION" >/dev/null
 
-# 6. Проверка: фид доступен
-sleep 3
-CODE=$(curl -s -o /dev/null -w "%{http_code}" -L "$SPARKLE_FEED_URL")
-echo ""
-if [ "$CODE" = "200" ]; then
-    echo "✅ Готово. Фид обновлений доступен (HTTP 200):"
-    echo "   $SPARKLE_FEED_URL"
-    echo "   Теперь «Проверить обновления…» работает, друзья получают апдейты."
-else
-    echo "⚠️  Релиз создан, но фид пока отдаёт HTTP $CODE (GitHub мог не успеть)."
-    echo "   Проверь через минуту: curl -IL $SPARKLE_FEED_URL"
+if [ -n "$1" ]; then
+    /usr/bin/sed -i '' -E "s/^APP_VERSION=.*/APP_VERSION=\"$APP_VERSION\"/" sparkle.config
+    /usr/bin/sed -i '' -E "s/^APP_BUILD=.*/APP_BUILD=\"$APP_BUILD\"/" sparkle.config
 fi
+
+# Проверяем тот самый фид, который запросят установленные копии.
+LIVE_FEED="$(mktemp)"
+trap 'rm -f "$LIVE_FEED"' EXIT
+for delay in 1 2 4 8; do
+    if curl --fail --silent --show-error --location "$SPARKLE_FEED_URL" -o "$LIVE_FEED" &&
+       cmp -s "$DIST/appcast.xml" "$LIVE_FEED"; then
+        echo "Готово. Опубликованный appcast совпадает с файлом выпуска."
+        exit 0
+    fi
+    sleep "$delay"
+done
+echo "Релиз создан, но проверка опубликованного appcast не прошла." >&2
+exit 1

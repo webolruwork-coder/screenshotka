@@ -387,7 +387,7 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         return true
     }
 
-    /// Пиковая амплитуда буфера (0…1) по первому каналу. Только для индикатора:
+    /// Пиковая амплитуда буфера (0…1) по каналам. Только для индикатора:
     /// смотрим каждый 4-й сэмпл, Float32 и Int16 — форматы, которые отдаёт SCK/CoreAudio.
     static func micPeak(_ sb: CMSampleBuffer) -> Float {
         guard let fd = CMSampleBufferGetFormatDescription(sb),
@@ -406,21 +406,31 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
                 sb, bufferListSizeNeededOut: nil, bufferListOut: abl, bufferListSize: needed,
                 blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0,
-                blockBufferOut: &block) == noErr,
-              let buf = UnsafeMutableAudioBufferListPointer(abl).first, let data = buf.mData else { return 0 }
+                blockBufferOut: &block) == noErr else { return 0 }
+        defer { withExtendedLifetime(block) {} }
         var m: Float = 0
-        if asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0, asbd.mBitsPerChannel == 32 {
-            let p = data.assumingMemoryBound(to: Float.self)
-            for i in stride(from: 0, to: Int(buf.mDataByteSize) / 4, by: 4) { m = max(m, abs(p[i])) }
-        } else if asbd.mBitsPerChannel == 16 {
-            let p = data.assumingMemoryBound(to: Int16.self)
-            for i in stride(from: 0, to: Int(buf.mDataByteSize) / 2, by: 4) { m = max(m, abs(Float(p[i])) / 32768) }
+        for buf in UnsafeMutableAudioBufferListPointer(abl) {
+            guard let data = buf.mData, buf.mNumberChannels > 0 else { continue }
+            let channels = Int(buf.mNumberChannels)
+            if asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0, asbd.mBitsPerChannel == 32 {
+                let samples = data.assumingMemoryBound(to: Float.self)
+                let count = Int(buf.mDataByteSize) / 4
+                for frame in stride(from: 0, to: count / channels, by: 4) {
+                    for channel in 0..<channels { m = max(m, abs(samples[frame * channels + channel])) }
+                }
+            } else if asbd.mBitsPerChannel == 16 {
+                let samples = data.assumingMemoryBound(to: Int16.self)
+                let count = Int(buf.mDataByteSize) / 2
+                for frame in stride(from: 0, to: count / channels, by: 4) {
+                    for channel in 0..<channels { m = max(m, abs(Float(samples[frame * channels + channel])) / 32768) }
+                }
+            }
         }
         return min(1, m)
     }
 
     /// Сдвиг всех таймингов буфера на offset (убирает паузы из таймлайна).
-    private static func adjustTiming(_ sb: CMSampleBuffer, by offset: CMTime) -> CMSampleBuffer? {
+    static func adjustTiming(_ sb: CMSampleBuffer, by offset: CMTime) -> CMSampleBuffer? {
         if offset == .zero { return sb }
         var count: CMItemCount = 0
         CMSampleBufferGetSampleTimingInfoArray(sb, entryCount: 0, arrayToFill: nil, entriesNeededOut: &count)

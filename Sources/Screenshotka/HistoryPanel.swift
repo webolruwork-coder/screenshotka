@@ -508,12 +508,12 @@ final class HistoryPanel: NSPanel {
             Task.detached(priority: .userInitiated) { [weak self] in
                 guard let cg = ImageStore.cgImage(from: url) else { return }
                 await MainActor.run { [weak self] in
-                    ImageStore.copyToClipboard(cg)
+                    guard ImageStore.copyToClipboard(cg) else { NSSound.beep(); return }
                     self?.onCopyImage?(cg)
                 }
             }
         case .video:
-            ImageStore.copyFileToClipboard(entry.url)
+            guard ImageStore.copyFileToClipboard(entry.url) else { NSSound.beep(); return }
             showToast(NSLocalizedString("Файл скопирован в буфер", comment: ""))
         }
     }
@@ -564,10 +564,16 @@ final class HistoryPanel: NSPanel {
         alert.addButton(withTitle: NSLocalizedString("Отмена", comment: ""))
         alert.alertStyle = .warning
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        for entry in allEntries {
-            try? FileManager.default.trashItem(at: entry.url, resultingItemURL: nil)
+        allEntries.removeAll { entry in
+            do {
+                try FileManager.default.trashItem(at: entry.url, resultingItemURL: nil)
+                return true
+            } catch {
+                NSLog("Не удалось удалить: \(error)")
+                return false
+            }
         }
-        allEntries = []
+        if !allEntries.isEmpty { NSSound.beep() }
         applyFilter()
     }
 
