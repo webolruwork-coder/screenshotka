@@ -58,3 +58,43 @@ MOCK
 chmod +x bin/create-dmg
 if ./make-dmg.sh; then exit 1; fi
 echo 'PASS Release: duplicate release, build failure, partial DMG'
+
+# Verify a signed fixture without a development keychain. Extraction is stubbed:
+# the sentinel proves a valid signature passed and a changed file was rejected first.
+source ./sparkle.config
+fixture="$work/fixture"
+mkdir "$fixture"
+archive="$fixture/Screenshotka-$APP_VERSION.zip"
+printf 'sample' > "$archive"
+swift -e '
+    import CryptoKit
+    import Foundation
+    let privateKey = Curve25519.Signing.PrivateKey()
+    let message = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+    let signature = try privateKey.signature(for: message)
+    print(privateKey.publicKey.rawRepresentation.base64EncodedString())
+    print(signature.base64EncodedString())
+' "$archive" > fixture-public
+pub="$(head -1 fixture-public)"
+sig="$(tail -1 fixture-public)"
+printf '\nSPARKLE_PUBLIC_KEY="%s"\n' "$pub" >> sparkle.config
+cat > "$fixture/appcast.xml" <<XML
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><item>
+<sparkle:version>$APP_BUILD</sparkle:version>
+<sparkle:shortVersionString>$APP_VERSION</sparkle:shortVersionString>
+<enclosure url="https://github.com/$SPARKLE_GITHUB_OWNER/$SPARKLE_GITHUB_REPO/releases/download/v$APP_VERSION/${archive##*/}" length="6" sparkle:edSignature="$sig"/>
+</item></channel></rss>
+XML
+cat > bin/ditto <<'MOCK'
+#!/bin/bash
+touch extraction-started
+exit 9
+MOCK
+chmod +x bin/ditto
+if ./verify-update.sh "$fixture"; then exit 1; fi
+test -e extraction-started
+rm extraction-started
+printf 'tamper' > "$archive"
+if ./verify-update.sh "$fixture"; then exit 1; fi
+test ! -e extraction-started
+echo 'PASS Sparkle public-key verification precedes archive extraction'

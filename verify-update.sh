@@ -21,13 +21,26 @@ match "номер сборки в appcast" "$(sparkle_value version)" "$APP_BUIL
 match "версия в appcast" "$(sparkle_value shortVersionString)" "$APP_VERSION"
 match "размер ZIP" "$(xml 'enclosure/@length')" "$(stat -f %z "$zip")"
 match "адрес ZIP" "$(xml 'enclosure/@url')" "https://github.com/$SPARKLE_GITHUB_OWNER/$SPARKLE_GITHUB_REPO/releases/download/v$APP_VERSION/${zip##*/}"
-match "ключ Sparkle" "$(Vendor/Sparkle/bin/generate_keys -p)" "$SPARKLE_PUBLIC_KEY"
 signature="$(xml "enclosure/@*[local-name()='edSignature' and namespace-uri()='$namespace']")"
 if [ -z "$signature" ]; then
     echo "В appcast отсутствует подпись архива." >&2
     exit 1
 fi
-Vendor/Sparkle/bin/sign_update --verify "$zip" "$signature"
+# Проверяем Ed25519 именно открытым ключом, встроенным в опубликованную линию.
+# sign_update --verify обращается к закрытой связке и может требовать UI в DarkWake.
+if ! swift -e '
+    import CryptoKit
+    import Foundation
+    let args = CommandLine.arguments
+    guard let publicKey = Data(base64Encoded: args[2]),
+          let signature = Data(base64Encoded: args[3]),
+          let key = try? Curve25519.Signing.PublicKey(rawRepresentation: publicKey),
+          let zip = try? Data(contentsOf: URL(fileURLWithPath: args[1]), options: .mappedIfSafe),
+          key.isValidSignature(signature, for: zip) else { exit(1) }
+' "$zip" "$SPARKLE_PUBLIC_KEY" "$signature"; then
+    echo "Подпись Sparkle не соответствует архиву или открытому ключу." >&2
+    exit 1
+fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 ditto -x -k "$zip" "$tmp"
