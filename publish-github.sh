@@ -105,7 +105,7 @@ else
 fi
 
 # 5. Публикация нового релиза.
-echo "→ Публикую релиз $TAG…"
+echo "→ Публикую релиз ${TAG}…"
 ASSETS=("$ZIP" "$DIST/appcast.xml")
 [ -n "$DMG" ] && [ -f "$DMG" ] && ASSETS+=("$DMG")
 gh release create "$TAG" "${ASSETS[@]}" "${TARGET[@]}" \
